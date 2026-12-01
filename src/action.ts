@@ -53,10 +53,29 @@ export function buildTask(t: Trigger, trigger = "@syok"): string {
 }
 
 export interface AgentOutcome { summary: string; stopped: string; touched: string[]; usageLine?: string; check?: { command: string; passed: boolean | null } }
-export interface ActionDeps { run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
+export interface ActionDeps { options?: { testWorkflow?: string }; run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
 export interface ActionResult { code: number; did: string; pr?: string; comment?: string }
 const GIT_ID = ["-c", "user.name=Syok Code", "-c", "user.email=syok-code@users.noreply.github.com"];
 const NO_SECRETS = [":(exclude).env", ":(exclude).env.*", ":(exclude)*.pem", ":(exclude)*.key", ":(exclude).syok/sessions", ":(exclude).syok/jobs", ":(exclude).syok/remote", ":(exclude).github/workflows"]; // workflow files are never committed by the cloud job
+
+/** The job's choices: flags first, then "action" in .syok/settings.json, then the defaults. Bad settings are ignored with a log line. */
+export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSteps?: string; log: (s: string) => void }): { model: string; maxSteps: number | undefined; testWorkflow: string } {
+  const a = o.settings && typeof o.settings.action === "object" && o.settings.action ? o.settings.action : {};
+  let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "";
+  if (a.model !== undefined) { if (typeof a.model === "string" && /^[A-Za-z0-9._:\/-]{1,100}$/.test(a.model.trim())) model = a.model.trim(); else o.log("Ignored action.model in .syok/settings.json: it must be a model name (text)."); }
+  if (a.maxSteps !== undefined) { if (typeof a.maxSteps === "number" && Number.isInteger(a.maxSteps)) maxSteps = Math.min(150, Math.max(10, a.maxSteps)); else o.log("Ignored action.maxSteps in .syok/settings.json: it must be a whole number (10 to 150)."); }
+  if (a.testWorkflow !== undefined) { if (typeof a.testWorkflow === "string" && /^[A-Za-z0-9._-]+\.ya?ml$/.test(a.testWorkflow) && !a.testWorkflow.startsWith(".")) testWorkflow = a.testWorkflow; else o.log("Ignored action.testWorkflow in .syok/settings.json: it must be a workflow file name in .github/workflows, like test.yml."); }
+  if (o.flagModel) model = o.flagModel;
+  if (o.flagMaxSteps) { const n = Math.floor(+o.flagMaxSteps); if (n > 0) maxSteps = n; }
+  return { model, maxSteps, testWorkflow };
+}
+/** The first line of a pull request body or comment when the work is not done. */
+export function warningOf(out: AgentOutcome): string {
+  const w: string[] = [];
+  if (out.stopped !== "finished" && out.stopped !== "answered") w.push(`**Not finished**: the AI stopped before finishing (${out.stopped || "unknown reason"}${out.stopped === "max_steps" ? ", it used all its steps" : ""}). Review carefully; more work is needed.`);
+  if (out.check?.passed === false) w.push(`**Project check failing**: \`${out.check.command}\` still fails.`);
+  return w.join("\n");
+}
 
 export async function runAction(d: ActionDeps): Promise<ActionResult> {
   const { run, log, env, root } = d;
@@ -87,12 +106,13 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
   try { out = await d.agent(buildTask(t, trigger), { readOnly: !!fromFork }); }
   catch (e: any) { const c = say("I could not finish this request: " + String(e?.message || e).slice(0, 1500)); return { code: 1, did: "agent error", comment: c }; }
 
+  const warn = warningOf(out); const lead = warn ? warn + "\n\n" : "";
   const foot = [out.usageLine ? "_" + out.usageLine + "_" : "", out.check ? (out.check.passed === true ? `Project check passed (\`${out.check.command}\`).` : out.check.passed === false ? `**The project check is still failing** (\`${out.check.command}\`).` : "") : ""].filter(Boolean).join("\n");
   const status = run("git", ["status", "--porcelain"], root);
   const changed = status.code === 0 && !!status.out.trim();
   if (!changed || fromFork) {
     const note = fromFork && changed ? "\n\n(This pull request comes from a fork, so I can only comment here, not change it.)" : "";
-    const c = say((out.summary || "(no answer)") + note + (foot ? "\n\n" + foot : ""));
+    const c = say(lead + (out.summary || "(no answer)") + note + (foot ? "\n\n" + foot : ""));
     return { code: out.stopped === "finished" || out.stopped === "answered" ? 0 : 1, did: "answered", comment: c };
   }
   const title = (t.isPr ? "Syok Code: " : `Syok Code: #${t.number} `) + (stripMention(t.body, trigger).split("\n")[0] || t.title).replace(/\s+/g, " ").slice(0, 70);
@@ -111,12 +131,13 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
       return { code: 1, did: "push failed", comment: c2 };
     }
   }
-  if (t.isPr) { const c = say(`${out.summary}\n\nI committed the changes to this pull request's branch.` + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c }; }
+  const testNote = startTests(gh, d.options?.testWorkflow, t.isPr ? "" : branch, run, root, log);
+  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c }; }
   const bodyDir = mkdtempSync(join(tmpdir(), "syok-pr-")); const bodyFile = join(bodyDir, "body.md");
   let prUrl = "";
   try {
-    writeFileSync(bodyFile, `${out.summary}\n\nCloses #${t.number}.\n\nMade by Syok Code at the request of @${t.author}. Please review before merging.` + (foot ? "\n\n" + foot : ""));
-    const pr = gh(["pr", "create", "--title", title, "--body-file", bodyFile, "--head", branch]);
+    writeFileSync(bodyFile, `${lead}${out.summary}\n\nCloses #${t.number}.\n\nMade by Syok Code at the request of @${t.author}. Please review before merging.` + (foot ? "\n\n" + foot : ""));
+    const pr = gh(["pr", "create", "--title", title, "--body-file", bodyFile, "--head", branch, ...(warn ? ["--draft"] : [])]);
     if (pr.code) {
       const repo = env.GITHUB_REPOSITORY || "";
       const c = say(`${out.summary}\n\nI pushed the changes to the branch \`${branch}\`, but could not open the pull request. ${/not permitted to create|createPullRequest/i.test(pr.out) ? "Allow it under Settings, Actions, General, \"Allow GitHub Actions to create and approve pull requests\"." : ""}${repo ? `\nOpen it yourself: https://github.com/${repo}/compare/${branch}?expand=1` : ""}\n\n\`\`\`\n${pr.out.slice(0, 500)}\n\`\`\``);
@@ -124,8 +145,17 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
     }
     prUrl = (pr.out.match(/https:\/\/\S+/) || [""])[0];
   } finally { try { rmSync(bodyDir, { recursive: true, force: true }); } catch {} }
-  const c = say(`${out.summary}\n\nI opened a pull request with the changes: ${prUrl || branch}` + (foot ? "\n\n" + foot : ""));
+  const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + (foot ? "\n\n" + foot : ""));
   return { code: 0, did: "opened pull request", pr: prUrl, comment: c };
+}
+/** Starts the repository's test workflow on the pushed branch. Pull requests opened with the job's token do not start other workflows, but workflow_dispatch does. Never fails the job. */
+function startTests(gh: (a: string[]) => { code: number; out: string }, file: string | undefined, branch: string, run: Run, root: string, log: (s: string) => void): string {
+  if (!file) return "";
+  let ref = branch; if (!ref) { const b = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], root); ref = b.code ? "" : b.out.trim(); }
+  if (!ref) return `\n\nI could not start the test workflow \`${file}\`: the branch name is unknown.`;
+  const r = gh(["workflow", "run", file, "--ref", ref]);
+  if (r.code) { log("Could not start the test workflow: " + r.out.slice(0, 300)); return `\n\nI could not start the test workflow \`${file}\` on \`${ref}\` (it needs \`on: workflow_dispatch\` and the job needs \`actions: write\`):\n\n\`\`\`\n${r.out.slice(0, 500)}\n\`\`\``; }
+  return `\n\nI started the test workflow \`${file}\` on \`${ref}\` (pull requests opened by this job do not start other workflows by themselves).`;
 }
 function prIsFromFork(gh: (a: string[]) => { code: number; out: string }, n: number): boolean {
   const r = gh(["pr", "view", String(n), "--json", "isCrossRepository", "--jq", ".isCrossRepository"]);
@@ -140,6 +170,11 @@ export const WORKFLOW = `name: Syok Code
 # - Only owners, members and collaborators of this repository can start it.
 # - The commands it runs are confined: they cannot write outside the checked-out project or read the keys of this job.
 # Needs two repository secrets (Settings > Secrets and variables > Actions): SYOK_BASE_URL and SYOK_API_KEY.
+# Optional, in .syok/settings.json: "action": {"model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml"}
+#   model: which Syok model the job uses. maxSteps: how many steps before it stops (10 to 150; default 40).
+#   testWorkflow: a workflow in .github/workflows with "on: workflow_dispatch" that the job starts on its branch after pushing,
+#   because pull requests opened by this job do not start your other workflows by themselves.
+# Unfinished work or a failing project check is opened as a draft pull request.
 # To let it open pull requests: Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
 on:
   issue_comment:
@@ -152,6 +187,7 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write
 concurrency:
   group: syok-\${{ github.event.issue.number || github.event.pull_request.number }}
   cancel-in-progress: false

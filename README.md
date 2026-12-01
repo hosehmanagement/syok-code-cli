@@ -43,6 +43,17 @@ What happens:
 - **On a pull request:** the change is committed to that pull request's branch.
 - **A question** ("@syok what does this function do?") is answered in a comment and nothing is changed.
 - Every answer ends with what was used (tokens, provider) and whether the project check passed.
+- **Unfinished work** (the AI used all its steps or stopped early) or a **failing project check** is opened as a **draft** pull request, and the pull request and the comment start with "Not finished" or "Project check failing".
+- Each provider switch is written to the job log with what the router said about the failed attempts (provider, status, short detail; keys hidden).
+
+Choosing the model, the step limit and a test workflow, in `.syok/settings.json` of the repository:
+```json
+{ "action": { "model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml" } }
+```
+- `model`: the Syok model the job uses (default `syok-coder`).
+- `maxSteps`: how many steps before it stops, 10 to 150 (default 40). Values outside are clamped; invalid values are ignored with a line in the log.
+- `testWorkflow`: a workflow file in `.github/workflows` that has `on: workflow_dispatch`. Pull requests opened with the job's token do not start your other workflows, so after pushing the job runs `gh workflow run <file> --ref <branch>` and says so in its comment. If that fails, the comment says why; the job does not fail. Needs `actions: write` in the workflow's permissions (included by `syok github-action`; add it by hand to an older `syok.yml`).
+- The flags `--model` and `--max-steps` on `syok action` win over these settings.
 
 Safety:
 - Only **owners, members and collaborators** of the repository can start it. Comments from anyone else, and from bots, are ignored.

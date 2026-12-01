@@ -168,6 +168,20 @@ export function shapeBody(base: string, body: any, env: Record<string, string | 
   const mt = maxTokensFromEnv(env); if (mt !== undefined && out.max_tokens === undefined) out.max_tokens = mt;
   return out;
 }
+/** Hides anything that looks like a key or token in text shown in logs. */
+export function scrubKeys(s: string): string {
+  return String(s || "")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/gi, "$1 [hidden]")
+    .replace(/\b(sk|syk|pk|rk|gsk|xai|hf|ghp|gho|ghs|github_pat|AIza)[-_A-Za-z0-9]{8,}/g, "[hidden]")
+    .replace(/\b((?:api[_-]?)?key|token|secret|password|authorization)(["']?\s*[:=]\s*["']?)[^\s"',;|]{6,}/gi, "$1$2[hidden]")
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[hidden]");
+}
+/** The log line for a provider switch: which providers failed and why (status and short detail from X-Syok-Attempt-Details), keys hidden, about 200 characters per provider. */
+export function describeSwitch(from: string, r: Route): string {
+  const parts = (r.details || "").split(" | ").map((x) => scrubKeys(x.trim())).filter(Boolean).map((x) => (x.length > 200 ? x.slice(0, 197) + "..." : x));
+  const why = parts.length ? "; failed attempts: " + parts.join(" | ") : !r.attempts || r.attempts === "1" ? "" : /^\d+$/.test(r.attempts) ? ", after " + r.attempts + " attempts" : "; attempts: " + scrubKeys(r.attempts).slice(0, 400);
+  return `(switched provider: ${from} -> ${r.provider}${why})`;
+}
 /** Which provider answered. A Syok router says so in its X-Syok-* reply headers; without them (your own key used directly), the provider comes from the address ("anthropic" for api.anthropic.com, otherwise "direct") and the model from the answer itself. */
 export function routeOf(base: string, h: Headers, bodyModel?: unknown): Route {
   const route = { provider: h.get("x-syok-provider") || "", model: h.get("x-syok-model") || "", attempts: h.get("x-syok-attempts") || "", details: h.get("x-syok-attempt-details") || "" };
@@ -349,7 +363,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     recordCall(res.usage, res.__route, model); // the usage history ("syok usage"); token counts only
     // Say so when a different provider answers than the step before: this is Syok switching for you.
     const prov = res.__route?.provider || "";
-    if (prov && ctx.depth === 0) { if (lastProvider && prov !== lastProvider) log(`(switched provider: ${lastProvider} -> ${prov}${res.__route.attempts && res.__route.attempts !== "1" ? ", after " + res.__route.attempts + " attempts" : ""})`); lastProvider = prov; }
+    if (prov && ctx.depth === 0) { if (lastProvider && prov !== lastProvider) log(describeSwitch(lastProvider, res.__route)); lastProvider = prov; }
     const msg = res.choices?.[0]?.message;
     if (!msg) throw new Error("The AI service returned no message.");
     // Some models (gpt-oss on Groq, for one) sometimes write the tool call as JSON text instead of a real tool call. Treat it as the call it was meant to be.

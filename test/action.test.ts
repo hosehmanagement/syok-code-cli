@@ -152,3 +152,62 @@ test("commands the AI starts never see keys or tokens", async () => {
     expect(out).not.toContain("LEAK-"); expect(out).toContain("PATH=");
   } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
 });
+
+// ---------- action-fixes: settings, provider-switch log, draft pull requests, test workflow ----------
+import { actionOptions } from "../src/action.ts";
+import { describeSwitch, scrubKeys } from "../src/agent.ts";
+
+test("A: .syok/settings.json action.model and action.maxSteps are used; maxSteps is clamped 10..150; bad values are ignored with a log line; flags win", () => {
+  const logs: string[] = []; const log = (s: string) => logs.push(s);
+  expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, log })).toEqual({ model: "syok-big", maxSteps: 90, testWorkflow: "" });
+  expect(actionOptions({ settings: {}, log })).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "" });
+  expect(actionOptions({ settings: { action: { maxSteps: 5 } }, log }).maxSteps).toBe(10);
+  expect(actionOptions({ settings: { action: { maxSteps: 999 } }, log }).maxSteps).toBe(150);
+  logs.length = 0;
+  const bad = actionOptions({ settings: { action: { model: 42, maxSteps: "lots", testWorkflow: "../evil.yml" } }, log });
+  expect(bad).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "" });
+  expect(logs.join("\n")).toContain("action.model"); expect(logs.join("\n")).toContain("action.maxSteps"); expect(logs.join("\n")).toContain("action.testWorkflow");
+  expect(actionOptions({ settings: { action: { maxSteps: 12.5 } }, log }).maxSteps).toBeUndefined();
+  expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, flagModel: "m2", flagMaxSteps: "200", log })).toMatchObject({ model: "m2", maxSteps: 200 }); // flags win, not clamped
+  expect(actionOptions({ settings: { action: { testWorkflow: "test.yml" } }, log }).testWorkflow).toBe("test.yml");
+  expect(WORKFLOW).toContain(".syok/settings.json"); expect(WORKFLOW).toContain("maxSteps"); expect(WORKFLOW).toContain("testWorkflow");
+  expect(readFileSync(join(import.meta.dir, "..", "README.md"), "utf8")).toContain('"action"');
+});
+
+test("B: a provider switch is logged with the router's attempt details, keys scrubbed, about 200 characters per provider", () => {
+  const long = "x".repeat(500);
+  const line = describeSwitch("deepseek", { provider: "qwen", model: "q", attempts: "deepseek:server_error,mistral:rate_limited,qwen:success", details: `deepseek:server_error(402) Insufficient Balance key sk-abcdef1234567890abcdef | mistral:rate_limited(429) ${long}` });
+  expect(line).toContain("deepseek -> qwen"); expect(line).toContain("deepseek:server_error(402) Insufficient Balance"); expect(line).toContain("mistral:rate_limited(429)");
+  expect(line).not.toContain("sk-abcdef1234567890abcdef"); expect(line).not.toContain("x".repeat(220));
+  expect(describeSwitch("a", { provider: "b", model: "", attempts: "a:server_error,b:success", details: "" })).toContain("a:server_error,b:success");
+  expect(scrubKeys("Bearer abcdefghijklmnop1234 and syk_secretvalue123 and key=AIzaSyA1234567890abcdefgh")).not.toMatch(/abcdefghijklmnop1234|syk_secretvalue123|AIzaSyA1234567890abcdefgh/);
+});
+
+test("C: unfinished work or a failing project check opens a DRAFT pull request and says so first", async () => {
+  const unfinished = harness(comment("@syok big job"), "issue_comment", async (t, o, work) => ({ ...(await edit("a.js", "module.exports = 2;\n")(t, o, work)), stopped: "max_steps" }));
+  expect(await unfinished.go()).toMatchObject({ did: "opened pull request" });
+  const create = unfinished.ghCalls.find((c) => c[1] === "create")!; expect(create).toContain("--draft");
+  expect(unfinished.bodies[0]).toStartWith("**Not finished**"); expect(unfinished.bodies.at(-1)).toStartWith("**Not finished**");
+  const failing = harness(comment("@syok fix"), "issue_comment", async (t, o, work) => ({ ...(await edit("a.js", "module.exports = 2;\n")(t, o, work)), check: { command: "bun test", passed: false } }));
+  await failing.go(); expect(failing.ghCalls.find((c) => c[1] === "create")).toContain("--draft"); expect(failing.bodies[0]).toStartWith("**Project check failing**");
+  const ok = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await ok.go();
+  expect(ok.ghCalls.find((c) => c[1] === "create")).not.toContain("--draft"); expect(ok.bodies[0]).not.toContain("Not finished");
+  const onPr = harness(comment("@syok more", { pr: true, number: 5 }), "issue_comment", async (t, o, work) => ({ ...(await edit("pr.txt", "x\n")(t, o, work)), stopped: "max_steps" }), { prBranch: "feature/x" });
+  await onPr.go(); expect(onPr.bodies.at(-1)).toStartWith("**Not finished**");
+});
+
+test("D: action.testWorkflow is started with gh workflow run after the push; a failure is explained and does not fail the job", async () => {
+  const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"), { env: {} });
+  (h as any); // runAction gets the option through ActionDeps.options
+  const go = () => runAction({ run: (c, a, cwd) => { if (c === "gh") { h.ghCalls.push(a); const i = a.indexOf("--body-file"); if (i >= 0) h.bodies.push(readFileSync(a[i + 1], "utf8")); if (a[1] === "create") return { code: 0, out: "https://github.com/me/app/pull/99\n" }; if (a[0] === "workflow") return { code: 1, out: "HTTP 422: Workflow does not have 'workflow_dispatch' trigger" }; return { code: 0, out: "" }; } return realRun(c, a, cwd); }, log: () => {}, root: h.work, env: { GITHUB_EVENT_NAME: "issue_comment", GITHUB_EVENT_PATH: (() => { const f = join(tmpDir("ev-"), "e.json"); writeFileSync(f, JSON.stringify(comment("@syok fix"))); return f; })(), GITHUB_REPOSITORY: "me/app", SYOK_BASE_URL: "https://x", SYOK_API_KEY: "k" }, options: { testWorkflow: "test.yml" }, agent: async (t, o) => edit("a.js", "module.exports = 2;\n")(t, o, h.work) });
+  const r = await go(); expect(r.code).toBe(0);
+  const wf = h.ghCalls.find((c) => c[0] === "workflow")!; expect(wf.slice(0, 3)).toEqual(["workflow", "run", "test.yml"]); expect(wf[3]).toBe("--ref"); expect(wf[4]).toMatch(/^syok\/issue-12-/);
+  expect(h.bodies.at(-1)).toContain("could not start the test workflow `test.yml`"); expect(h.bodies.at(-1)).toContain("workflow_dispatch");
+  const good = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"));
+  // started successfully
+  const r2 = await runAction({ run: (c, a, cwd) => { if (c === "gh") { good.ghCalls.push(a); const i = a.indexOf("--body-file"); if (i >= 0) good.bodies.push(readFileSync(a[i + 1], "utf8")); if (a[1] === "create") return { code: 0, out: "https://github.com/me/app/pull/99\n" }; return { code: 0, out: "" }; } return realRun(c, a, cwd); }, log: () => {}, root: good.work, env: { GITHUB_EVENT_NAME: "issue_comment", GITHUB_EVENT_PATH: (() => { const f = join(tmpDir("ev-"), "e.json"); writeFileSync(f, JSON.stringify(comment("@syok fix"))); return f; })(), GITHUB_REPOSITORY: "me/app", SYOK_BASE_URL: "https://x", SYOK_API_KEY: "k" }, options: { testWorkflow: "test.yml" }, agent: async (t, o) => edit("a.js", "module.exports = 2;\n")(t, o, good.work) });
+  expect(r2.code).toBe(0); expect(good.bodies.at(-1)).toContain("I started the test workflow `test.yml`");
+  expect(WORKFLOW).toContain("actions: write");
+  // without the option no workflow is started
+  const none = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await none.go(); expect(none.ghCalls.some((c) => c[0] === "workflow")).toBe(false);
+});
