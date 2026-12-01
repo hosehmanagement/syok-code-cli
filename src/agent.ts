@@ -1,4 +1,5 @@
 import { recordCall } from "./usage.ts";
+import { foldMessages, isTooManyMessages } from "./fold.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { memoryPrompt, memoryDir } from "./memory.ts";
 import { runParallel, describeParallel, requestProblem, cleanNames, workerLimit } from "./parallel.ts";
@@ -356,7 +357,18 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
         if (r.removed) { messages.splice(0, messages.length, ...r.messages); log("(the earlier conversation was summarized to save room)"); } else summaryFailed = true;
       } catch (e: any) { summaryFailed = true; log("(could not summarize the chat: " + e.message + ")"); }
     }
-    const res = await chat(o.base, o.key, { model, messages, tools: toolDefs(ctx), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log);
+    const maxMsgs = profile.maxMessages || 180;
+    { const fr = foldMessages(messages, { maxMessages: maxMsgs, keepRecent: profile.keepRecent, todos: ctx.todos }); if (fr.folded) { messages.splice(0, messages.length, ...fr.messages); log(`(${fr.folded} older messages folded into one note to stay under ${maxMsgs} messages)`); } }
+    let res: any;
+    try { res = await chat(o.base, o.key, { model, messages, tools: toolDefs(ctx), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log); }
+    catch (e: any) {
+      if (!isTooManyMessages(e) || o.signal?.aborted) throw e;
+      // The server still refused the number of messages: fold harder once and retry this step once.
+      const fr = foldMessages(messages, { maxMessages: Math.max(4, Math.floor(Math.min(maxMsgs, messages.length) / 2)), keepRecent: Math.max(1, Math.floor(profile.keepRecent / 2)), todos: ctx.todos });
+      if (fr.folded) messages.splice(0, messages.length, ...fr.messages);
+      log(`(the AI service refused the number of messages; folded ${fr.folded} more and retrying once)`);
+      res = await chat(o.base, o.key, { model, messages, tools: toolDefs(ctx), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log);
+    }
     tokens += res.usage?.total_tokens || 0;
     if (res.__route) routes.push(res.__route);
     addUsage(usage, res.usage, res.__route);

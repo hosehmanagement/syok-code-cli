@@ -6,13 +6,14 @@ export interface Profile {
   maxSteps: number;
   compactAtChars: number; // when the chat grows past this, old tool output is shortened
   keepRecent: number;     // how many of the newest tool results stay in full
+  maxMessages: number;    // when the chat has more messages than this, the oldest turns are folded into one note
   maxToolChars: number;   // one tool result is cut to this many characters
   fuzzyEdit: boolean;     // let edit_file match text that differs only in spaces/indentation
   nudgeTests: boolean;    // after edits with no test run, ask once whether tests were run
   systemExtra: string;
 }
 export const DEFAULT: Profile = {
-  name: "default", temperature: 0.2, maxSteps: 40, compactAtChars: 120_000, keepRecent: 6,
+  name: "default", temperature: 0.2, maxSteps: 40, compactAtChars: 120_000, keepRecent: 6, maxMessages: 180,
   maxToolChars: 12_000, fuzzyEdit: true, nudgeTests: true, systemExtra: "",
 };
 // Small or free models run with short context, so compact earlier and keep outputs short.
