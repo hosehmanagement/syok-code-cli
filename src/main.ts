@@ -275,7 +275,10 @@ if (process.argv[2] === "github-action") {
 if (process.argv[2] === "action") {
   // Runs inside GitHub Actions (see: syok github-action). A missing key is answered with a comment, so it is handled in there.
   const { runAction } = await import("./action.ts"); const aroot = resolve(arg("--cwd", process.cwd()));
-  const m = arg("--model", "syok-coder");
+  const { actionOptions } = await import("./action.ts");
+  const aopt = actionOptions({ settings: readJson(join(aroot, ".syok", "settings.json")), flagModel: arg("--model", ""), flagMaxSteps: arg("--max-steps", ""), log: (x) => console.log(x) });
+  const m = aopt.model;
+  console.log(`(Model: ${m}; step limit: ${aopt.maxSteps ?? "default"}${aopt.testWorkflow ? "; test workflow: " + aopt.testWorkflow : ""})`);
   // In GitHub's cloud the keys of the job sit in the environment of this program and of the shell that started it. Removing
   // them from the AI's commands is not enough: a command could read them from the list of running programs. So the commands
   // are confined whenever this machine allows it (the workflow file installs what that needs).
@@ -286,9 +289,9 @@ if (process.argv[2] === "action") {
     else { setConfine(plan as any); console.log(process.platform === "linux" ? "(Commands run confined: they cannot write outside the project or see other programs and their keys.)" : "(Commands run confined: they cannot write outside the project or read folders that hold keys.)"); }
   }
   const r = await runAction({
-    run: realRun, log: (x) => console.log(x), env: { ...process.env, SYOK_BASE_URL: base, SYOK_API_KEY: key }, root: aroot,
+    options: { testWorkflow: aopt.testWorkflow }, run: realRun, log: (x) => console.log(x), env: { ...process.env, SYOK_BASE_URL: base, SYOK_API_KEY: key }, root: aroot,
     agent: async (task, o) => {
-      const st = pluginSettings(aroot, readJson(join(aroot, ".syok", "settings.json"))); const pf = pickProfile(m, undefined, {});
+      const st = pluginSettings(aroot, readJson(join(aroot, ".syok", "settings.json"))); const pf = pickProfile(m, undefined, {}); if (aopt.maxSteps) pf.maxSteps = aopt.maxSteps;
       const c = makeCtx(aroot, "auto", async () => false, st, pf);
       c.workflowEdits = { cloud: true }; // the cloud @syok job never edits workflow files, whatever the flags or settings
       c.web = { base, key, exaKey: process.env.EXA_API_KEY || undefined, state: {} };
