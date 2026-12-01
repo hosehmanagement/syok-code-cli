@@ -5,7 +5,8 @@
 import type { Msg } from "./agent.ts";
 import { renderTodos, type TodoItem } from "./todo.ts";
 
-export const FOLD_MARK = "[Earlier steps folded to keep the chat short]";
+export const FOLD_MARK = "[Earlier steps, folded]";
+const SEP = "\n\n" + FOLD_MARK;
 export interface FoldOptions { maxMessages: number; keepRecent: number; todos?: TodoItem[] }
 
 /** True for the server's "too many messages" answer (HTTP 400 mentioning max 200 / messages). */
@@ -31,11 +32,10 @@ const EDITS = new Set(["edit_file", "write_file", "multi_edit", "apply_patch", "
 const READS = new Set(["read_file", "view_image", "outline"]);
 const RUNS = new Set(["run_command", "bash", "shell"]);
 
-function summarize(folded: Msg[][], todos?: TodoItem[]): string {
-  const read = new Set<string>(), edited = new Set<string>(), cmds: string[] = [], earlier: string[] = [];
+function summarize(folded: Msg[][], todos?: TodoItem[], prior = ""): string {
+  const read = new Set<string>(), edited = new Set<string>(), cmds: string[] = [], earlier: string[] = prior ? [prior] : [];
   let lastTodo = "";
   for (const u of folded) for (const msg of u) {
-    if (msg.role === "user" && typeof msg.content === "string" && msg.content.startsWith(FOLD_MARK)) { earlier.push(msg.content.slice(FOLD_MARK.length).trim()); continue; }
     if (msg.role !== "assistant" || !msg.tool_calls) continue;
     for (const c of msg.tool_calls) {
       const name = c.function?.name, a = args(c);
@@ -59,7 +59,7 @@ function summarize(folded: Msg[][], todos?: TodoItem[]): string {
   const t = todos?.length ? renderTodos(todos) : lastTodo;
   if (t) parts.push("Latest todo list:\n" + t);
   parts.push("Continue the task from the newest steps below.");
-  return parts.join("\n\n");
+  return parts.join("\n\n").replace(/^\[Earlier steps, folded\]\n\n/, "");
 }
 
 /** Fold the oldest turns when the chat has more than maxMessages messages. Returns the same array when nothing changes. */
@@ -69,7 +69,7 @@ export function foldMessages(m: Msg[], o: FoldOptions): { messages: Msg[]; folde
   if (head < m.length && m[head].role === "user") head++; // the original task
   const all = turns(m, head);
   // keep at most keepRecent turns, fewer if they do not fit next to the head and the one summary note
-  const room = o.maxMessages - head - 1;
+  const room = o.maxMessages - head;
   let keep = 0, used = 0;
   for (let i = all.length - 1; i >= 0 && keep < Math.max(0, o.keepRecent); i--) {
     if (used + all[i].length > room) break;
@@ -78,7 +78,19 @@ export function foldMessages(m: Msg[], o: FoldOptions): { messages: Msg[]; folde
   const cut = all.length - keep;
   if (cut <= 0) return { messages: m, folded: 0 };
   const foldedTurns = all.slice(0, cut);
-  const note: Msg = { role: "user", content: summarize(foldedTurns, o.todos) };
-  const out = [...m.slice(0, head), note, ...all.slice(cut).flat()];
+  // The note goes INSIDE the task message (some providers refuse two user messages in a row).
+  // The task text stays verbatim at the start; an earlier fold block is replaced, never added twice.
+  const t = head > 0 ? m[head - 1] : undefined;
+  if (!t || t.role !== "user") return { messages: m, folded: 0 };
+  const parts: any[] | null = Array.isArray(t.content) ? t.content : null;
+  const pi = parts ? parts.findIndex((p) => p?.type === "text" && typeof p.text === "string") : -1;
+  const text: string | null = typeof t.content === "string" ? t.content : pi >= 0 ? parts![pi].text : null;
+  if (text === null) return { messages: m, folded: 0 }; // no text to carry the note
+  const at = text.indexOf(SEP);
+  const task = at >= 0 ? text.slice(0, at) : text;
+  const prior = at >= 0 ? text.slice(at + SEP.length).replace(/\n*Continue the task from the newest steps below\.\s*$/, "").trim() : "";
+  const merged = task + SEP + "\n" + summarize(foldedTurns, o.todos, prior);
+  const content = parts ? parts.map((p, i) => (i === pi ? { ...p, text: merged } : p)) : merged;
+  const out = [...m.slice(0, head - 1), { ...t, content }, ...all.slice(cut).flat()];
   return { messages: out, folded: foldedTurns.reduce((n, u) => n + u.length, 0) };
 }

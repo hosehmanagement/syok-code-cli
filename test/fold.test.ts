@@ -15,6 +15,7 @@ function longChat(steps: number) {
   }
   return m;
 }
+function noUserPairs(m: any[]) { for (let i = 1; i < m.length; i++) expect(m[i].role === "user" && m[i - 1].role === "user").toBe(false); }
 function noOrphans(m: any[]) {
   for (let i = 0; i < m.length; i++) {
     if (m[i].role !== "tool") continue;
@@ -32,8 +33,9 @@ test("400 messages in: at most maxMessages out, head and recent turns verbatim, 
   const r = foldMessages(m, { maxMessages: 180, keepRecent: 6, todos });
   expect(r.folded).toBeGreaterThan(0);
   expect(r.messages.length).toBeLessThanOrEqual(180);
-  expect(r.messages[0]).toBe(m[0]); expect(r.messages[1]).toBe(m[1]);
-  const s = r.messages[2]; expect(s.role).toBe("user");
+  expect(r.messages[0]).toBe(m[0]); expect(r.messages[1].role).toBe("user");
+  expect(r.messages[1].content.startsWith("TASK: fix it\n\n")).toBe(true); noUserPairs(r.messages);
+  const s = r.messages[1];
   expect(s.content).toContain("f0.ts"); expect(s.content).toMatch(/bun test 188 -> passed/);
   expect(s.content).toMatch(/bun test 191 -> failed/); expect(s.content).toContain("f1.ts"); expect(s.content).toContain("fix bug");
   expect(r.messages.slice(-12)).toEqual(m.slice(-12)); // the newest 6 turns untouched
@@ -57,7 +59,15 @@ test("folding twice keeps what the first fold remembered", () => {
   const r1 = foldMessages(longChat(200), { maxMessages: 180, keepRecent: 6 });
   const more = [...r1.messages, ...longChat(100).slice(2)];
   const r2 = foldMessages(more, { maxMessages: 180, keepRecent: 6 });
-  expect(r2.messages.length).toBeLessThanOrEqual(180); expect(r2.messages[2].content).toContain("f0.ts"); noOrphans(r2.messages);
+  expect(r2.messages.length).toBeLessThanOrEqual(180); const t = r2.messages[1].content;
+  expect(t).toContain("f0.ts"); expect(t.startsWith("TASK: fix it\n\n")).toBe(true); noOrphans(r2.messages); noUserPairs(r2.messages);
+  expect(t.split("[Earlier steps, folded]").length).toBe(2); // the fold block never appears twice
+});
+test("a task with pictures (content parts) still carries the fold note in its text part", () => {
+  const m = longChat(100); m[1] = { role: "user", content: [{ type: "text", text: "TASK: pic" }, { type: "image_url", image_url: { url: "data:x" } }] };
+  const r = foldMessages(m, { maxMessages: 50, keepRecent: 4 });
+  expect(r.messages.length).toBeLessThanOrEqual(50); noUserPairs(r.messages); noOrphans(r.messages);
+  const parts = r.messages[1].content; expect(parts[0].text.startsWith("TASK: pic\n\n[Earlier steps, folded]")).toBe(true); expect(parts[1]).toEqual(m[1].content[1]);
 });
 test("recognises the Syok 'max 200' answer", () => {
   expect(isTooManyMessages(new Error("The AI service failed: HTTP 400 from syok: messages is required (max 200)"))).toBe(true);
@@ -71,7 +81,7 @@ test("agent folds before calling the AI so the request stays within maxMessages"
   const ai = fakeAI([...steps, call("finish", { summary: "done" })]);
   const r = await runAgent({ root: d, task: "t", base: "http://fake", key: "k", mode: "auto", fetchImpl: ai.f, profile: { ...DEFAULT, maxSteps: 60, maxMessages: 20, keepRecent: 3 } });
   expect(r.stopped).toBe("finished");
-  for (const s of ai.seen) { expect(s.messages.length).toBeLessThanOrEqual(20); noOrphans(s.messages); }
+  for (const s of ai.seen) { expect(s.messages.length).toBeLessThanOrEqual(20); noOrphans(s.messages); noUserPairs(s.messages); expect(s.messages[1].content.startsWith("Task:\nt\n")).toBe(true); }
 });
 test("on HTTP 400 'max 200' the agent folds harder and retries the step once", async () => {
   const d = tmpProject(Object.fromEntries(Array.from({ length: 30 }, (_, i) => ["a" + i + ".txt", "x"]))); let failed = 0;
@@ -82,7 +92,7 @@ test("on HTTP 400 'max 200' the agent folds harder and retries the step once", a
   expect(r.stopped).toBe("finished");
   const last = ai.seen[ai.seen.length - 1];
   expect(last.messages.length).toBeLessThan(failed); noOrphans(last.messages);
-  expect(last.messages[2].content).toContain("folded");
+  expect(last.messages[1].content).toContain("[Earlier steps, folded]"); noUserPairs(last.messages);
 });
 test("a second 400 after the retry ends the run as before", async () => {
   const d = tmpProject({ "a.txt": "x" });
