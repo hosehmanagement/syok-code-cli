@@ -211,3 +211,10 @@ test("D: action.testWorkflow is started with gh workflow run after the push; a f
   // without the option no workflow is started
   const none = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await none.go(); expect(none.ghCalls.some((c) => c[0] === "workflow")).toBe(false);
 });
+
+test("#404: an answer-only run that hit the step limit is not reported as answered", async () => {
+  const h = harness(comment("@syok explain"), "issue_comment", async () => ({ summary: "Stopped after 120 steps without finishing.", stopped: "max_steps", touched: [], steps: 120 }));
+  const r = await h.go();
+  expect(r.did).not.toBe("answered"); expect(r).toMatchObject({ code: 1, did: "stopped at the step limit (120 steps) without finishing", limit: 120 });
+  expect(h.bodies.at(-1)).toStartWith("**Not finished**: stopped at the step limit (120 steps) without finishing.");
+});

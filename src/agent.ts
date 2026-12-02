@@ -1,9 +1,9 @@
 import { recordCall } from "./usage.ts";
 import { foldMessages, isTooManyMessages } from "./fold.ts";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { memoryPrompt, memoryDir } from "./memory.ts";
 import { runParallel, describeParallel, requestProblem, cleanNames, workerLimit } from "./parallel.ts";
-import { join } from "node:path";
+import { join, resolve, relative, sep } from "node:path";
 import { agentSystem } from "./agents.ts";
 import { getConfine, confineHint } from "./confine.ts";
 import { toolDefs, makeCtx, runTool, undoAll, READONLY, runCheckCommand, commandTimeout, type Ctx } from "./tools.ts";
@@ -101,14 +101,95 @@ export function loadInstructions(root: string, home = homedir()): string {
   return out;
 }
 export const size = (m: Msg[]) => m.reduce((n, x) => n + (typeof x.content === "string" ? x.content.length : 0) + (x.tool_calls ? JSON.stringify(x.tool_calls).length : 0), 0);
-/** Shorten old tool results when the chat gets long. Newest keepRecent results stay whole. */
+/** Tools whose output is something the AI read (a file, matches, an outline). */
+const READ_TOOLS = new Set(["read_file", "search", "outline", "find_symbol", "peek_file"]);
+/** How many of the newest read results stay whole however old they are: up to 4, but never more than half of the
+ * compaction size at the largest tool result, so whole reads alone can never push the chat over the limit
+ * (default profile: 4 x 12,000 = 48,000 of 120,000 characters; small models: 3 x 6,000 of 40,000). */
+export function keepReadsFor(p: Profile): number { return Math.max(1, Math.min(4, Math.floor(p.compactAtChars / 2 / Math.max(1, p.maxToolChars)))); }
+/** What tool call (name and arguments) each tool reply answers, by tool_call_id. */
+function callsById(messages: Msg[]): Map<string, { name: string; args: any }> {
+  const m = new Map<string, { name: string; args: any }>();
+  for (const x of messages) for (const t of x.tool_calls || []) { let args: any = {}; try { args = JSON.parse(t.function?.arguments || "{}"); } catch {} m.set(t.id, { name: t.function?.name, args }); }
+  return m;
+}
+/** The short note left in place of an old read result: what was read, and its first lines, so the AI is not blind to it. */
+export function readNote(name: string, args: any, c: string): string {
+  const all = c.split("\n"); const head = all.slice(0, 4).map((l) => l.slice(0, 160)).join("\n");
+  let what = name;
+  if (name === "read_file") { const nums = all.map((l) => /^\s*(\d+)  /.exec(l)?.[1]).filter(Boolean).map(Number); const a = nums[0] ?? (args.start_line || 1), b = nums.length ? nums[nums.length - 1] : (args.end_line || a); what = `read_file ${args.path} lines ${a}-${b}`; }
+  else if (name === "search") what = `search "${String(args.pattern).slice(0, 80)}" in ${args.path || "."}${args.glob ? " (" + args.glob + ")" : ""}: ${c === "No matches." ? 0 : all.length} result lines`;
+  else what = `${name} ${args.path || args.name || ""}`.trim();
+  return `[old output shortened] ${what} (${all.length} lines, ${c.length} characters). First lines:\n${head}\n... (you saw the rest earlier; read it again only if you need lines that are not shown here)`;
+}
+/** After this many reads refused as repeats, the run stops as stuck (the same stop as the loop guard's). */
+export const REREAD_STOP = 8;
+/** Remembers what the AI already read in this run, so an identical read of something unchanged gets a short note
+ * instead of the same content again (issue #404: one range was read 7 times). A read_file is "the same" when its
+ * lines lie inside a range read before and the file's size and time are unchanged; a search, outline or symbol
+ * lookup is the same when its arguments match and no tool that can change files has run since. */
+export class ReadLedger {
+  private reads: { rel: string; s: number; e: number; sig: string; step: number; msg: Msg; again: number }[] = [];
+  private other = new Map<string, { step: number; epoch: number; msg: Msg; again: number }>();
+  epoch = 0; refused = 0;
+  constructor(private root: string) {}
+  private file(path: any): { rel: string; sig: string; n: number } | null {
+    try {
+      const abs = resolve(this.root, String(path || "")); const rel = relative(this.root, abs).split(sep).join("/");
+      if (!rel || rel.startsWith("..")) return null;
+      const st = statSync(abs); if (!st.isFile() || st.size > 2_000_000) return null;
+      return { rel, sig: st.size + ":" + st.mtimeMs, n: readFileSync(abs, "utf8").split("\n").length };
+    } catch { return null; }
+  }
+  private whole(m: Msg, messages: Msg[]) { return messages.includes(m) && !String(m.content).startsWith("[old output"); }
+  /** The note to send instead of running the tool, or "" to run it. */
+  check(name: string, args: any, messages: Msg[]): string {
+    if (name === "read_file") {
+      const f = this.file(args.path); if (!f) return "";
+      const s = Math.max(1, args.start_line || 1), e = Math.min(f.n, args.end_line || f.n);
+      const r = this.reads.findLast((x) => x.rel === f.rel && x.sig === f.sig && x.s <= s && x.e >= e); if (!r) return "";
+      // A result that was shortened away is served once more (the note may not hold what is needed); after that only the note.
+      if (!this.whole(r.msg, messages) && r.again < 1) return "";
+      this.refused++;
+      return `You already read ${f.rel} lines ${r.s}-${r.e} at step ${r.step}; it has not changed. Use what you read, or read a different range.`;
+    }
+    if (!READ_TOOLS.has(name)) return "";
+    const o = this.other.get(name + JSON.stringify(args));
+    if (!o || o.epoch !== this.epoch || (!this.whole(o.msg, messages) && o.again < 1)) return "";
+    this.refused++;
+    return `You already ran this ${name === "search" ? "search" : name} at step ${o.step}; nothing has changed since. Use what it returned, or try something different.`;
+  }
+  /** Record a result that was really sent. */
+  saw(name: string, args: any, out: string, step: number, msg: Msg) {
+    if (!READONLY.has(name)) { this.epoch++; return; } // a tool that can change files: earlier searches may be stale
+    if (/^Error/.test(out) || /characters cut\]/.test(out)) return; // the AI did not see it all: reading again is fair
+    if (name === "read_file") {
+      const f = this.file(args.path); if (!f) return;
+      const s = Math.max(1, args.start_line || 1), e = Math.min(f.n, args.end_line || f.n);
+      const prev = this.reads.findLast((x) => x.rel === f.rel && x.sig === f.sig && x.s <= s && x.e >= e);
+      this.reads.push({ rel: f.rel, s, e, sig: f.sig, step, msg, again: prev ? prev.again + 1 : 0 });
+    } else if (READ_TOOLS.has(name)) {
+      const k = name + JSON.stringify(args); const prev = this.other.get(k);
+      this.other.set(k, { step, epoch: this.epoch, msg, again: prev && prev.epoch === this.epoch ? prev.again + 1 : 0 });
+    }
+  }
+}
+/** Shorten old tool results when the chat gets long. Newest keepRecent results stay whole, and so do the newest
+ * keepReadsFor(p) read results; an older read result becomes a note with its path, line range and first lines. */
 export function compact(messages: Msg[], p: Profile): number {
   if (size(messages) <= p.compactAtChars) return 0;
   const idx = messages.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
+  const calls = callsById(messages);
+  const readIdx = idx.filter((i) => READ_TOOLS.has(calls.get(messages[i].tool_call_id || "")?.name || ""));
+  const keepReads = new Set(readIdx.slice(-keepReadsFor(p)));
   let n = 0;
   for (const i of idx.slice(0, Math.max(0, idx.length - p.keepRecent))) {
     const c = messages[i].content as string;
-    if (typeof c === "string" && c.length > 240 && !c.startsWith("[old output")) { messages[i].content = `[old output shortened] ${c.slice(0, 160).replace(/\s+/g, " ")} ...`; n++; }
+    if (typeof c !== "string" || c.length <= 240 || c.startsWith("[old output")) continue;
+    const call = calls.get(messages[i].tool_call_id || "");
+    if (call && READ_TOOLS.has(call.name)) { if (keepReads.has(i)) continue; messages[i].content = readNote(call.name, call.args, c); }
+    else messages[i].content = `[old output shortened] ${c.slice(0, 160).replace(/\s+/g, " ")} ...`;
+    n++;
   }
   return n;
 }
@@ -348,6 +429,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     todoTries++; messages.push({ role: "user", content: todoNudge(ctx.todos!) }); log(`[todo check] ${openTodos(ctx.todos).length} item(s) still open; asked the AI to finish them`);
     return true;
   };
+  const ledger = new ReadLedger(ctx.root);
   while (steps < profile.maxSteps) {
     steps++;
     if (compact(messages, profile)) log("(older tool output shortened to save room)");
@@ -407,9 +489,14 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
         break;
       }
       const sig = name + JSON.stringify(args); repeats = sig === lastSig ? repeats + 1 : 0; lastSig = sig;
-      let out: string;
+      let out: string; let fresh = false;
+      const again = repeats < 2 && !["delegate", "parallel_edit"].includes(name) ? ledger.check(name, args, messages) : "";
       if (repeats >= 5) { stopped = "stuck"; summary = "Stopped: the AI kept repeating the same step."; finished = true; out = "stopped"; }
       else if (repeats >= 2) out = "You have made this exact call several times with the same result. Try a different approach.";
+      else if (again) {
+        out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`);
+        if (ledger.refused >= REREAD_STOP) { stopped = "stuck"; summary = `Stopped: the AI kept re-reading what it had already read (${ledger.refused} times).`; finished = true; }
+      }
       else if (name === "delegate") {
         if (ctx.depth > 0) out = "Error: helpers cannot delegate further.";
         else { log(`> delegate ${JSON.stringify(args).slice(0, 140)}`); const r = roleOf(args); out = r === null ? `Error: there is no helper called "${String(args.role).slice(0, 60)}". Use explorer, worker${ctx.agents?.length ? " or one of: " + ctx.agents.map((x) => x.name).join(", ") : ""}.` : await (early.get(i) ?? sub(String(args.task || ""), r).catch((e) => "Error: " + e.message)); }
@@ -421,7 +508,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
         if (pre.notice) log("[hook] " + pre.notice);
         if (pre.block) out = "Blocked by a hook: " + (pre.message || "no reason given") + (pre.context ? "\n[hook] " + pre.context : "");
         else {
-          out = await runTool(ctx, name, args);
+          out = await runTool(ctx, name, args); fresh = true;
           if (ctx.todoChanged) { ctx.todoChanged = false; log(renderTodos(ctx.todos || [])); }
           const post = await runHooks(hooks.PostToolUse, "PostToolUse", { tool: name, args, result: out.slice(0, 2000), cwd: ctx.root }, ctx.root, name, { result: out });
           if (post.notice) log("[hook] " + post.notice);
@@ -430,7 +517,9 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
           if (post.context) out += "\n[hook] " + post.context;
         }
       }
-      messages.push({ role: "tool", tool_call_id: tc.id, name, content: out });
+      const reply: Msg = { role: "tool", tool_call_id: tc.id, name, content: out };
+      messages.push(reply);
+      if (fresh) ledger.saw(name, args, out, steps, reply); else if (name === "delegate" || name === "parallel_edit") ledger.epoch++;
       if (finished) break;
     }
     // any explorers we started but never reached must still finish before we move on
