@@ -71,7 +71,7 @@ export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSte
   const a = o.settings && typeof o.settings.action === "object" && o.settings.action ? o.settings.action : {};
   let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "";
   if (a.model !== undefined) { if (typeof a.model === "string" && /^[A-Za-z0-9._:\/-]{1,100}$/.test(a.model.trim())) model = a.model.trim(); else o.log("Ignored action.model in .syok/settings.json: it must be a model name (text)."); }
-  if (a.maxSteps !== undefined) { if (typeof a.maxSteps === "number" && Number.isInteger(a.maxSteps)) maxSteps = Math.min(150, Math.max(10, a.maxSteps)); else o.log("Ignored action.maxSteps in .syok/settings.json: it must be a whole number (10 to 150)."); }
+  if (a.maxSteps !== undefined) { if (typeof a.maxSteps === "number" && Number.isInteger(a.maxSteps)) maxSteps = Math.min(1000, Math.max(10, a.maxSteps)); else o.log("Ignored action.maxSteps in .syok/settings.json: it must be a whole number (10 to 1000)."); }
   if (a.testWorkflow !== undefined) { if (typeof a.testWorkflow === "string" && /^[A-Za-z0-9._-]+\.ya?ml$/.test(a.testWorkflow) && !a.testWorkflow.startsWith(".")) testWorkflow = a.testWorkflow; else o.log("Ignored action.testWorkflow in .syok/settings.json: it must be a workflow file name in .github/workflows, like test.yml."); }
   if (o.flagModel) model = o.flagModel;
   if (o.flagMaxSteps) { const n = Math.floor(+o.flagMaxSteps); if (n > 0) maxSteps = n; }
@@ -183,7 +183,7 @@ export const WORKFLOW = `name: Syok Code
 # - The commands it runs are confined: they cannot write outside the checked-out project or read the keys of this job.
 # Needs two repository secrets (Settings > Secrets and variables > Actions): SYOK_BASE_URL and SYOK_API_KEY.
 # Optional, in .syok/settings.json: "action": {"model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml"}
-#   model: which Syok model the job uses. maxSteps: how many steps before it stops (10 to 150; default 40).
+#   model: which Syok model the job uses. maxSteps: how many steps before it stops (10 to 1000; default 40).
 #   testWorkflow: a workflow in .github/workflows with "on: workflow_dispatch" that the job starts on its branch after pushing,
 #   because pull requests opened by this job do not start your other workflows by themselves.
 # Unfinished work or a failing project check is opened as a draft pull request.

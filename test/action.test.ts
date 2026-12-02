@@ -157,12 +157,13 @@ test("commands the AI starts never see keys or tokens", async () => {
 import { actionOptions } from "../src/action.ts";
 import { describeSwitch, scrubKeys } from "../src/agent.ts";
 
-test("A: .syok/settings.json action.model and action.maxSteps are used; maxSteps is clamped 10..150; bad values are ignored with a log line; flags win", () => {
+test("A: .syok/settings.json action.model and action.maxSteps are used; maxSteps is clamped 10..1000; bad values are ignored with a log line; flags win", () => {
   const logs: string[] = []; const log = (s: string) => logs.push(s);
   expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, log })).toEqual({ model: "syok-big", maxSteps: 90, testWorkflow: "" });
   expect(actionOptions({ settings: {}, log })).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "" });
   expect(actionOptions({ settings: { action: { maxSteps: 5 } }, log }).maxSteps).toBe(10);
-  expect(actionOptions({ settings: { action: { maxSteps: 999 } }, log }).maxSteps).toBe(150);
+  expect(actionOptions({ settings: { action: { maxSteps: 999 } }, log }).maxSteps).toBe(999);
+  expect(actionOptions({ settings: { action: { maxSteps: 5000 } }, log }).maxSteps).toBe(1000);
   logs.length = 0;
   const bad = actionOptions({ settings: { action: { model: 42, maxSteps: "lots", testWorkflow: "../evil.yml" } }, log });
   expect(bad).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "" });
