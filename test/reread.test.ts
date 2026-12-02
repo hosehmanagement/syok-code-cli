@@ -89,6 +89,20 @@ test("a range whose output was shortened is served once more, then only the note
   expect(tools[9]).toMatch(/^You already read a\.txt lines 1-60 at step 8; it has not changed\./);
 });
 
+test("a range whose every copy was shortened is served again, not refused (runs on #405 and #409)", async () => {
+  const d = tmpProject({ "a.txt": lines(60) });
+  // a.txt is read, pushed out of the kept reads, read again, pushed out again, then read a third time
+  const script: any[] = [call("read_file", { path: "a.txt" })];
+  const others = (k: string) => { for (let i = 0; i < 3; i++) { writeFileSync(join(d, `${k}${i}.txt`), lines(60, k + i)); script.push(call("read_file", { path: `${k}${i}.txt` })); } };
+  others("o"); script.push(call("read_file", { path: "a.txt" })); others("p"); script.push(call("read_file", { path: "a.txt" }), call("finish", { summary: "ok" }));
+  const ai = fakeAI(script.map((s) => () => s));
+  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, noSummary: true, profile: { ...DEFAULT, compactAtChars: 6000, keepRecent: 1, maxToolChars: 4000 } } as any);
+  const tools = r.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+  expect(tools[8]).not.toMatch(/^You already read/);
+  const sent = ai.seen.find((q: any) => q.messages.filter((m: any) => m.role === "tool").length === 9)!;
+  expect(String(sent.messages.filter((m: any) => m.role === "tool")[8].content)).toContain("line 60");
+});
+
 test("repeated re-reads count toward the loop guard and stop a run that only re-reads", async () => {
   const d = tmpProject({ "a.txt": lines(20), "b.txt": lines(20) });
   let n = 0; const ai = fakeAI([() => call("read_file", { path: n++ % 2 ? "b.txt" : "a.txt" })]);

@@ -147,15 +147,15 @@ export class ReadLedger {
     if (name === "read_file") {
       const f = this.file(args.path); if (!f) return "";
       const s = Math.max(1, args.start_line || 1), e = Math.min(f.n, args.end_line || f.n);
-      const r = this.reads.findLast((x) => x.rel === f.rel && x.sig === f.sig && x.s <= s && x.e >= e); if (!r) return "";
-      // A result that was shortened away is served once more (the note may not hold what is needed); after that only the note.
-      if (!this.whole(r.msg, messages) && r.again < 1) return "";
+      // Refuse only while a whole copy of the range is still in the chat. Once every copy was shortened or folded away
+      // the AI no longer has the lines, so a refusal only sends it to cat/sed/base64 work-arounds (#405, #409 runs).
+      const r = this.reads.findLast((x) => x.rel === f.rel && x.sig === f.sig && x.s <= s && x.e >= e && this.whole(x.msg, messages)); if (!r) return "";
       this.refused++;
       return `You already read ${f.rel} lines ${r.s}-${r.e} at step ${r.step}; it has not changed. Use what you read, or read a different range.`;
     }
     if (!READ_TOOLS.has(name)) return "";
     const o = this.other.get(name + JSON.stringify(args));
-    if (!o || o.epoch !== this.epoch || (!this.whole(o.msg, messages) && o.again < 1)) return "";
+    if (!o || o.epoch !== this.epoch || !this.whole(o.msg, messages)) return "";
     this.refused++;
     return `You already ran this ${name === "search" ? "search" : name} at step ${o.step}; nothing has changed since. Use what it returned, or try something different.`;
   }
