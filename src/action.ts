@@ -52,9 +52,17 @@ export function buildTask(t: Trigger, trigger = "@syok"): string {
   return lines.join("\n");
 }
 
-export interface AgentOutcome { summary: string; stopped: string; touched: string[]; usageLine?: string; check?: { command: string; passed: boolean | null } }
+export interface AgentOutcome { summary: string; stopped: string; touched: string[]; /** Steps used (the limit, when stopped is "max_steps"). */ steps?: number; usageLine?: string; check?: { command: string; passed: boolean | null } }
 export interface ActionDeps { options?: { testWorkflow?: string }; run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
-export interface ActionResult { code: number; did: string; pr?: string; comment?: string }
+export interface ActionResult { code: number; did: string; pr?: string; comment?: string; /** Set when the AI stopped at the step limit: how many steps it had. */ limit?: number }
+/** The words for a run that used all its steps (the job log and the issue or pull request comment say the same). */
+export const stepLimitText = (n?: number) => `stopped at the step limit (${n ?? "?"} steps) without finishing`;
+/** The job's last log line. A run that hit the step limit is never called "answered" (issue #404). */
+export function resultLine(r: ActionResult): string {
+  if (r.limit === undefined) return "Result: " + r.did;
+  const t = stepLimitText(r.limit);
+  return "Result: " + t + (r.did && r.did !== t && r.did !== "answered" ? "; " + r.did : "");
+}
 const GIT_ID = ["-c", "user.name=Syok Code", "-c", "user.email=syok-code@users.noreply.github.com"];
 const NO_SECRETS = [":(exclude).env", ":(exclude).env.*", ":(exclude)*.pem", ":(exclude)*.key", ":(exclude).syok/sessions", ":(exclude).syok/jobs", ":(exclude).syok/remote", ":(exclude).github/workflows"]; // workflow files are never committed by the cloud job
 
@@ -72,7 +80,8 @@ export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSte
 /** The first line of a pull request body or comment when the work is not done. */
 export function warningOf(out: AgentOutcome): string {
   const w: string[] = [];
-  if (out.stopped !== "finished" && out.stopped !== "answered") w.push(`**Not finished**: the AI stopped before finishing (${out.stopped || "unknown reason"}${out.stopped === "max_steps" ? ", it used all its steps" : ""}). Review carefully; more work is needed.`);
+  if (out.stopped === "max_steps") w.push(`**Not finished**: ${stepLimitText(out.steps)}. Review carefully; more work is needed.`);
+  else if (out.stopped !== "finished" && out.stopped !== "answered") w.push(`**Not finished**: the AI stopped before finishing (${out.stopped || "unknown reason"}). Review carefully; more work is needed.`);
   if (out.check?.passed === false) w.push(`**Project check failing**: \`${out.check.command}\` still fails.`);
   return w.join("\n");
 }
@@ -103,9 +112,11 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
   if (t.isPr) { const co = gh(["pr", "checkout", String(t.number)]); if (co.code) { const c = say("I could not check out this pull request's branch, so I did nothing.\n\n```\n" + co.out.slice(0, 800) + "\n```"); return { code: 1, did: "checkout failed", comment: c }; } }
 
   let out: AgentOutcome;
+  let lim: { limit?: number } = {};
   try { out = await d.agent(buildTask(t, trigger), { readOnly: !!fromFork }); }
   catch (e: any) { const c = say("I could not finish this request: " + String(e?.message || e).slice(0, 1500)); return { code: 1, did: "agent error", comment: c }; }
 
+  if (out.stopped === "max_steps") lim = { limit: out.steps };
   const warn = warningOf(out); const lead = warn ? warn + "\n\n" : "";
   const foot = [out.usageLine ? "_" + out.usageLine + "_" : "", out.check ? (out.check.passed === true ? `Project check passed (\`${out.check.command}\`).` : out.check.passed === false ? `**The project check is still failing** (\`${out.check.command}\`).` : "") : ""].filter(Boolean).join("\n");
   const status = run("git", ["status", "--porcelain"], root);
@@ -113,7 +124,8 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
   if (!changed || fromFork) {
     const note = fromFork && changed ? "\n\n(This pull request comes from a fork, so I can only comment here, not change it.)" : "";
     const c = say(lead + (out.summary || "(no answer)") + note + (foot ? "\n\n" + foot : ""));
-    return { code: out.stopped === "finished" || out.stopped === "answered" ? 0 : 1, did: "answered", comment: c };
+    const done = out.stopped === "finished" || out.stopped === "answered";
+    return { code: done ? 0 : 1, did: out.stopped === "max_steps" ? stepLimitText(out.steps) : done ? "answered" : `stopped without finishing (${out.stopped || "unknown reason"})`, comment: c, ...lim };
   }
   const title = (t.isPr ? "Syok Code: " : `Syok Code: #${t.number} `) + (stripMention(t.body, trigger).split("\n")[0] || t.title).replace(/\s+/g, " ").slice(0, 70);
   const steps: Array<[string, string[]]> = [];
@@ -126,13 +138,13 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
     const r = run(c, a, root);
     if (r.code) {
       const nothing = a.includes("commit") && /nothing to commit|nothing added/i.test(r.out);
-      if (nothing) { const c2 = say((out.summary || "(no answer)") + (foot ? "\n\n" + foot : "")); return { code: 0, did: "answered", comment: c2 }; }
+      if (nothing) { const c2 = say(lead + (out.summary || "(no answer)") + (foot ? "\n\n" + foot : "")); return out.stopped === "max_steps" ? { code: 1, did: stepLimitText(out.steps), comment: c2, ...lim } : { code: 0, did: "answered", comment: c2 }; }
       const c2 = say(`${out.summary}\n\nI made changes but could not save them (\`${c} ${a.filter((x) => !x.startsWith("user.") && x !== "-c").slice(0, 2).join(" ")}\` failed):\n\n\`\`\`\n${r.out.slice(0, 800)}\n\`\`\``);
-      return { code: 1, did: "push failed", comment: c2 };
+      return { code: 1, did: "push failed", comment: c2, ...lim };
     }
   }
   const testNote = startTests(gh, d.options?.testWorkflow, t.isPr ? "" : branch, run, root, log);
-  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c }; }
+  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
   const bodyDir = mkdtempSync(join(tmpdir(), "syok-pr-")); const bodyFile = join(bodyDir, "body.md");
   let prUrl = "";
   try {
@@ -141,12 +153,12 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
     if (pr.code) {
       const repo = env.GITHUB_REPOSITORY || "";
       const c = say(`${out.summary}\n\nI pushed the changes to the branch \`${branch}\`, but could not open the pull request. ${/not permitted to create|createPullRequest/i.test(pr.out) ? "Allow it under Settings, Actions, General, \"Allow GitHub Actions to create and approve pull requests\"." : ""}${repo ? `\nOpen it yourself: https://github.com/${repo}/compare/${branch}?expand=1` : ""}\n\n\`\`\`\n${pr.out.slice(0, 500)}\n\`\`\``);
-      return { code: 1, did: "branch pushed, pull request failed", comment: c };
+      return { code: 1, did: "branch pushed, pull request failed", comment: c, ...lim };
     }
     prUrl = (pr.out.match(/https:\/\/\S+/) || [""])[0];
   } finally { try { rmSync(bodyDir, { recursive: true, force: true }); } catch {} }
   const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + (foot ? "\n\n" + foot : ""));
-  return { code: 0, did: "opened pull request", pr: prUrl, comment: c };
+  return { code: 0, did: "opened pull request", pr: prUrl, comment: c, ...lim };
 }
 /** Starts the repository's test workflow on the pushed branch. Pull requests opened with the job's token do not start other workflows, but workflow_dispatch does. Never fails the job. */
 function startTests(gh: (a: string[]) => { code: number; out: string }, file: string | undefined, branch: string, run: Run, root: string, log: (s: string) => void): string {

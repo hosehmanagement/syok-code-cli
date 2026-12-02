@@ -274,7 +274,7 @@ if (process.argv[2] === "github-action") {
 }
 if (process.argv[2] === "action") {
   // Runs inside GitHub Actions (see: syok github-action). A missing key is answered with a comment, so it is handled in there.
-  const { runAction } = await import("./action.ts"); const aroot = resolve(arg("--cwd", process.cwd()));
+  const { runAction, resultLine } = await import("./action.ts"); const aroot = resolve(arg("--cwd", process.cwd()));
   const { actionOptions } = await import("./action.ts");
   const aopt = actionOptions({ settings: readJson(join(aroot, ".syok", "settings.json")), flagModel: arg("--model", ""), flagMaxSteps: arg("--max-steps", ""), log: (x) => console.log(x) });
   const m = aopt.model;
@@ -298,10 +298,10 @@ if (process.argv[2] === "action") {
       if (o.readOnly) c.allowed = READONLY;
       const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x) });
       c.bg.stopAll(); c.pty?.stopAll();
-      return { summary: res.summary, stopped: res.stopped, touched: res.touched, usageLine: describeUsage(res.usage, st.prices), check: res.check };
+      return { summary: res.summary, stopped: res.stopped, steps: res.steps, touched: res.touched, usageLine: describeUsage(res.usage, st.prices), check: res.check };
     },
   });
-  console.log("Result: " + r.did); process.exit(r.code);
+  console.log(resultLine(r)); process.exit(r.code);
 }
 if (process.argv[2] === "usage") {
   // The usage history: what Syok Code used, by day, by who really answered and by project. Read from ~/.syok/usage.
