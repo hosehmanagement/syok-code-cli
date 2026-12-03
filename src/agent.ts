@@ -89,6 +89,8 @@ export interface Opts {
   now?: () => number;
   /** A skill that needs commands is running: finishing without running any is sent back (twice at most). */
   mustRun?: boolean;
+  /** A cloud job: before finishing, ask once that every part of the task is done (JOB_CHECK). */
+  jobCheck?: boolean;
   /** Pictures (data: addresses) sent with the first message of this turn. */
   images?: string[];
   /** Do not summarize the chat when it gets very long. */
@@ -139,6 +141,14 @@ export const ESCALATE_EVERY = 4;
  * escalating "act now" notes first; and the longest burst seen in real runs (#404-#410) was 8, so a working run never
  * comes near it, while a truly looping one is stopped within minutes instead of burning its 6 hours. */
 export const NO_PROGRESS_STOP = 60;
+/** Tools that only look (issue #425: a job spent 608 of 823 steps reading). Once the act-now note has been given, these
+ * are left out of the request, and a call to one is answered with READ_PAUSE_TEXT, until the AI edits a file or runs a
+ * command (or READ_PAUSE_MAX steps pass). */
+export const READ_PAUSE = new Set(["list_files", "read_file", "search", "find_files", "find_symbol", "outline", "peek_file", "lsp", "view_image", "web_fetch", "web_search", "delegate"]);
+export const READ_PAUSE_MAX = 8;
+export const READ_PAUSE_TEXT = "Reading is paused because you were told to act. Make the edit with edit_file or write_file, or run the tests with run_command, using what you already read. Reading works again after that.";
+/** Asked once before a cloud job finishes (issue #425: a job ended "answered" with half its parts undone). */
+export const JOB_CHECK = "Before you finish, check the task part by part.";
 export const ACT_NOW = "Stop reading. Act now: make the edit with edit_file or write_file, or run the tests with run_command, using what you already read.";
 /** Remembers what the AI already read in this run, so an identical read of something unchanged gets a short note
  * instead of the same content again (issue #404: one range was read 7 times). A read_file is "the same" when its
@@ -447,11 +457,23 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     todoTries++; messages.push({ role: "user", content: todoNudge(ctx.todos!) }); log(`[todo check] ${openTodos(ctx.todos).length} item(s) still open; asked the AI to finish them`);
     return true;
   };
+  let jobTries = 0;
+  const jobGate = (): boolean => {
+    if (!o.jobCheck || ctx.depth > 0 || ctx.mode === "plan" || jobTries >= 1) return false;
+    jobTries++;
+    const changed = [...ctx.touched].map((p) => relative(ctx.root, resolve(ctx.root, p)).split(sep).join("/"));
+    messages.push({ role: "user", content: JOB_CHECK + " " + (changed.length ? `Files you changed: ${changed.slice(0, 40).join(", ")}.` : "You have not changed any file.") + " For every numbered part or item of the task, name the change and the test that does it. If any part has no change or no test yet, do it now with edit_file, write_file and run_command. If a part truly needs no change, call finish and say why for that part." });
+    log(`[job check] asked the AI to check every part of the task (${changed.length} file(s) changed)`);
+    return true;
+  };
   const ledger = new ReadLedger(ctx.root);
   const clock = o.now || Date.now;
   const st = { toolCalls: {} as Record<string, number>, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0 };
+  let paused = 0; // steps left in a read pause (0 = reading allowed)
   let idle = 0; // actions in a row that made no progress (refused repeat reads, identical calls)
+  const defs = () => paused > 0 ? toolDefs(ctx).filter((x: any) => !READ_PAUSE.has(x.function.name)) : toolDefs(ctx);
   while (steps < profile.maxSteps) {
+    if (paused > 0) paused--;
     if (o.deadline && clock() >= o.deadline) { stopped = "time_limit"; summary = `Stopped: the time limit for this job is near (after ${steps} steps). The work so far is kept so the next job can continue it.`; break; }
     steps++;
     if (compact(messages, profile)) { st.compactions++; log("(older tool output shortened to save room)"); }
@@ -464,14 +486,14 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     const maxMsgs = profile.maxMessages || 180;
     { const fr = foldMessages(messages, { maxMessages: maxMsgs, keepRecent: profile.keepRecent, todos: ctx.todos }); if (fr.folded) { st.compactions++; messages.splice(0, messages.length, ...fr.messages); log(`(${fr.folded} older messages folded into one note to stay under ${maxMsgs} messages)`); } }
     let res: any;
-    try { res = await chat(o.base, o.key, { model, messages, tools: toolDefs(ctx), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log); }
+    try { res = await chat(o.base, o.key, { model, messages, tools: defs(), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log); }
     catch (e: any) {
       if (!isTooManyMessages(e) || o.signal?.aborted) throw e;
       // The server still refused the number of messages: fold harder once and retry this step once.
       const fr = foldMessages(messages, { maxMessages: Math.max(4, Math.floor(Math.min(maxMsgs, messages.length) / 2)), keepRecent: Math.max(1, Math.floor(profile.keepRecent / 2)), todos: ctx.todos });
       if (fr.folded) messages.splice(0, messages.length, ...fr.messages);
       log(`(the AI service refused the number of messages; folded ${fr.folded} more and retrying once)`);
-      res = await chat(o.base, o.key, { model, messages, tools: toolDefs(ctx), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log);
+      res = await chat(o.base, o.key, { model, messages, tools: defs(), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log);
     }
     tokens += res.usage?.total_tokens || 0;
     if (res.__route) routes.push(res.__route);
@@ -491,6 +513,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       if (profile.nudgeTests && !nudged && ctx.touched.size && !ctx.ran.tests) { nudged = true; messages.push({ role: "user", content: "You changed files but have not run any tests or checks. Run them now, or call finish and say why you could not." }); continue; }
       if (runGate()) continue;
       if (await checkGate()) continue;
+      if (jobGate()) continue;
       if (await stopGate()) continue;
       summary = String(msg.content || "(no summary)"); stopped = "answered"; break;
     }
@@ -505,7 +528,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       if (args === null) { messages.push({ role: "tool", tool_call_id: tc.id, name, content: "Error: the tool arguments were not valid JSON. Send the call again with valid JSON." }); continue; }
       if (name === "finish") {
         messages.push({ role: "tool", tool_call_id: tc.id, name, content: "ok" });
-        if (runGate() || todoGate() || await checkGate() || await stopGate()) { for (let j = i + 1; j < calls.length; j++) messages.push({ role: "tool", tool_call_id: calls[j].id, name: calls[j].function?.name, content: "skipped" }); break; }
+        if (runGate() || todoGate() || await checkGate() || jobGate() || await stopGate()) { for (let j = i + 1; j < calls.length; j++) messages.push({ role: "tool", tool_call_id: calls[j].id, name: calls[j].function?.name, content: "skipped" }); break; }
         summary = String(args.summary || ""); stopped = "finished"; finished = true;
         const left = ctx.depth === 0 && ctx.mode !== "plan" ? openTodos(ctx.todos) : [];
         if (left.length) { summary += `\n(Todo items left open: ${left.map((t) => t.id + ". " + t.text).join("; ")})`; log(`[todo] finished with ${left.length} item(s) left open`); }
@@ -514,13 +537,15 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       const sig = name + JSON.stringify(args); repeats = sig === lastSig ? repeats + 1 : 0; lastSig = sig;
       let out: string; let fresh = false;
       const again = repeats < 2 && !["delegate", "parallel_edit"].includes(name) ? ledger.check(name, args, messages) : "";
-      if (repeats >= 2 || again) {
+      const held = !again && repeats < 2 && paused > 0 && READ_PAUSE.has(name) && ctx.depth === 0; // a new read while reading is paused
+      if (held || repeats >= 2 || again) {
         // No progress: a refused repeat read or the same call again. Never a stop by itself (decision 24): every
         // ESCALATE_EVERY in a row the AI gets the read note again and an order to act; only NO_PROGRESS_STOP in a row stops it.
         idle++;
-        if (again) { out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`); }
-        else { st.duplicateCalls++; out = "You have made this exact call several times with the same result. Try a different approach."; }
-        if (idle % ESCALATE_EVERY === 0) { st.escalations++; out += "\n" + (again && ledger.last ? "What you read there:\n" + ledger.last + "\n" : "") + ACT_NOW; log(`[loop guard] ${idle} actions in a row without progress; told the AI to act`); }
+        if (held) { out = READ_PAUSE_TEXT; log(`> ${name} (reading is paused until the AI acts)`); }
+        else if (again) { out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`); }
+        else { st.duplicateCalls++; out = "You have made this exact call several times with the same result. Try a different approach." + (paused > 0 && READ_PAUSE.has(name) ? "\n" + READ_PAUSE_TEXT : ""); }
+        if (idle % ESCALATE_EVERY === 0) { if (ctx.depth === 0) paused = READ_PAUSE_MAX + 1; st.escalations++; out += "\n" + (again && ledger.last ? "What you read there:\n" + ledger.last + "\n" : "") + ACT_NOW; log(`[loop guard] ${idle} actions in a row without progress; told the AI to act`); }
         // a helper has only 20-30 steps in all, so it is stopped sooner
         if (idle >= (ctx.depth > 0 ? 6 : NO_PROGRESS_STOP)) { stopped = "stuck"; finished = true; summary = again ? `Stopped: the AI kept re-reading what it had already read (${idle} actions in a row without progress; ${ledger.refused} refused re-reads in all).` : `Stopped: the AI kept repeating the same step (${idle} actions in a row without progress).`; }
       }
@@ -548,6 +573,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       messages.push(reply);
       if (fresh) {
         idle = 0;
+        if (!READ_PAUSE.has(name) && name !== "todo") paused = 0; // an edit or a command ends a read pause
         if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && /^Error/.test(out)) st.failedEdits++;
         if (name === "run_command" && TEST_RE.test(String(args.command || ""))) st.testRuns++;
       }
