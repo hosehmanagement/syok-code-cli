@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { createInterface } from "node:readline/promises";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { runAgent, makeCtx, undoAll, askModel, type Msg , emptyUsage, mergeUsage, describeUsage, type Result } from "./agent.ts";
@@ -127,6 +127,9 @@ Options:
                         auto = run everything except blocked commands
   --profile <name>      tuning profile from profiles.json
   --max-steps <n>       stop after n steps
+  --stop-by <time>      stop on its own at this time (seconds since 1970; or set SYOK_STOP_BY), keeping the work so far:
+                        a job in GitHub Actions uses it to hand over before the runner's time limit
+  --stats-file <path>   write the run log (tool calls, refused re-reads, compactions, failed edits, test runs, end reason) there as JSON
   --workers <n>         parallel editing: how many workers may change the project at once, each in its own copy (default 2, at most 8, 0 = off).
                         Needs a git project. You are asked before they start; their changes are joined into your folder and /undo takes them back.
                         "parallel_workers": 3 in .syok/settings.json makes it the default
@@ -278,7 +281,8 @@ if (process.argv[2] === "action") {
   const { actionOptions } = await import("./action.ts");
   const aopt = actionOptions({ settings: readJson(join(aroot, ".syok", "settings.json")), flagModel: arg("--model", ""), flagMaxSteps: arg("--max-steps", ""), log: (x) => console.log(x) });
   const m = aopt.model;
-  console.log(`(Model: ${m}; step limit: ${aopt.maxSteps ?? "default"}${aopt.testWorkflow ? "; test workflow: " + aopt.testWorkflow : ""})`);
+  const stopBy = stopByOf(arg("--stop-by", "") || process.env.SYOK_STOP_BY || "");
+  console.log(`(Model: ${m}; step limit: ${aopt.maxSteps ?? "default"}${aopt.testWorkflow ? "; test workflow: " + aopt.testWorkflow : ""}${aopt.autoContinue ? "; follow-up jobs: up to " + aopt.autoContinue : ""}${stopBy ? "; stops by " + new Date(stopBy).toISOString() : ""})`);
   // In GitHub's cloud the keys of the job sit in the environment of this program and of the shell that started it. Removing
   // them from the AI's commands is not enough: a command could read them from the list of running programs. So the commands
   // are confined whenever this machine allows it (the workflow file installs what that needs).
@@ -289,16 +293,18 @@ if (process.argv[2] === "action") {
     else { setConfine(plan as any); console.log(process.platform === "linux" ? "(Commands run confined: they cannot write outside the project or see other programs and their keys.)" : "(Commands run confined: they cannot write outside the project or read folders that hold keys.)"); }
   }
   const r = await runAction({
-    options: { testWorkflow: aopt.testWorkflow }, run: realRun, log: (x) => console.log(x), env: { ...process.env, SYOK_BASE_URL: base, SYOK_API_KEY: key }, root: aroot,
+    options: { testWorkflow: aopt.testWorkflow, autoContinue: aopt.autoContinue }, run: realRun, log: (x) => console.log(x), env: { ...process.env, SYOK_BASE_URL: base, SYOK_API_KEY: key }, root: aroot,
     agent: async (task, o) => {
       const st = pluginSettings(aroot, readJson(join(aroot, ".syok", "settings.json"))); const pf = pickProfile(m, undefined, {}); if (aopt.maxSteps) pf.maxSteps = aopt.maxSteps;
       const c = makeCtx(aroot, "auto", async () => false, st, pf);
       c.workflowEdits = { cloud: true }; // the cloud @syok job never edits workflow files, whatever the flags or settings
       c.web = { base, key, exaKey: process.env.EXA_API_KEY || undefined, state: {} };
       if (o.readOnly) c.allowed = READONLY;
-      const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x) });
+      const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x), deadline: stopBy || undefined });
       c.bg.stopAll(); c.pty?.stopAll();
-      return { summary: res.summary, stopped: res.stopped, steps: res.steps, touched: res.touched, usageLine: describeUsage(res.usage, st.prices), check: res.check };
+      const open = (res.todos || []).filter((x: any) => x.status !== "done").map((x: any) => x.id + ". " + x.text).join("; ");
+      if (res.stats) console.log("Run log: " + JSON.stringify(res.stats));
+      return { summary: res.summary, stopped: res.stopped, steps: res.steps, touched: res.touched, usageLine: describeUsage(res.usage, st.prices), check: res.check, stats: res.stats, todos: open };
     },
   });
   console.log(resultLine(r)); process.exit(r.code);
@@ -435,7 +441,7 @@ async function turn(text: string) {
   } catch (e: any) { console.log("Error: " + e.message); }
 }
 async function readStdin(): Promise<string> { const ch: Buffer[] = []; for await (const c of process.stdin) ch.push(c as Buffer); return Buffer.concat(ch).toString("utf8").trim(); }
-const VALUE_FLAGS = new Set(["--lang", "--to", "--out", "--cwd", "--model", "--mode", "--profile", "--max-steps", "-p", "--task-file"]);
+const VALUE_FLAGS = new Set(["--lang", "--to", "--out", "--cwd", "--model", "--mode", "--profile", "--max-steps", "-p", "--task-file", "--stop-by", "--stats-file"]);
 function words(s: string) { return (s.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2")); }
 function modeTask(kind: Kind, toks: string[]) {
   const pos: string[] = []; const f: Record<string, string> = {};
@@ -527,9 +533,14 @@ if (prompt === "-" || (!prompt && !rl && !KINDS.includes(sub))) prompt = await r
 if (prompt) {
   if (readOnlyRun) ctx.allowed = READONLY;
   const im = extractImages(root, prompt); im.notes.forEach((n) => console.error("(" + n + ")"));
-  const r = await runAgent({ root, task: im.text, images: im.images, base, key, model, mode, ask, settings, profile, ctx, log, history, onToken });
+  const stopBy = stopByOf(arg("--stop-by", "") || process.env.SYOK_STOP_BY || "");
+  const r = await runAgent({ root, task: im.text, images: im.images, base, key, model, mode, ask, settings, profile, ctx, log, history, onToken, deadline: stopBy || undefined });
+  if (r.stats) {
+    const sf = arg("--stats-file", ""); if (sf) { try { writeFileSync(resolve(sf), JSON.stringify(r.stats, null, 2) + "\n"); } catch (e: any) { console.error("Could not write the run log to " + sf + ": " + e.message); } }
+    const { writeJobSummary } = await import("./action.ts"); writeJobSummary(process.env, r.stats);
+  }
   history = r.messages; lastSummary = r.summary || lastSummary; persist();
-  if (JSON_OUT) console.log(JSON.stringify({ summary: r.summary, session: sessionId, steps: r.steps, tokens: r.tokens, touched: r.touched, stopped: r.stopped, ranTests: r.ranTests, commands: r.commands, declined: r.declined, usage: r.usage, check: r.check ?? null, todos: ctx.todos || [] }));
+  if (JSON_OUT) console.log(JSON.stringify({ summary: r.summary, session: sessionId, steps: r.steps, tokens: r.tokens, touched: r.touched, stopped: r.stopped, ranTests: r.ranTests, commands: r.commands, declined: r.declined, usage: r.usage, check: r.check ?? null, todos: ctx.todos || [], stats: r.stats ?? null }));
   else console.log("\n" + r.summary + "\n" + report(r));
   if (!stay) { rl?.close(); process.exit(r.stopped === "finished" || r.stopped === "answered" ? 0 : 1); }
   ctx.allowed = undefined;
@@ -623,3 +634,10 @@ for (;;) {
   await turn(line);
 }
 rl.close();
+/** --stop-by / SYOK_STOP_BY: seconds since 1970 (as "date +%s" prints), or a date and time; 0 when unset or not understood. */
+function stopByOf(v: string): number {
+  const t = v.trim(); if (!t) return 0;
+  if (/^\d{9,11}$/.test(t)) return +t * 1000;
+  const d = Date.parse(t); if (Number.isFinite(d)) return d;
+  console.error("(Ignored the stop time " + JSON.stringify(t.slice(0, 40)) + ": use seconds since 1970, like date +%s prints.)"); return 0;
+}

@@ -48,10 +48,12 @@ What happens:
 
 Choosing the model, the step limit and a test workflow, in `.syok/settings.json` of the repository:
 ```json
-{ "action": { "model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml" } }
+{ "action": { "model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml", "autoContinue": 0 } }
 ```
 - `model`: the Syok model the job uses (default `syok-coder`).
-- `maxSteps`: how many steps before it stops, 10 to 1000 (default 40). Values outside are clamped; invalid values are ignored with a line in the log.
+- `maxSteps`: how many steps before it stops, 10 to 100000 (default 40; 100000 is in effect no limit). Values outside are clamped; invalid values are ignored with a line in the log.
+- `autoContinue`: how many follow-up jobs an unfinished job may start (0 to 20, default 0). A job that ends unfinished (its time is nearly up, or it is stuck) pushes its work to a draft pull request and starts the workflow again with `workflow_dispatch` (inputs `pr`, `chain`, `note`); the follow-up job reads the pull request, its issue and the branch's changes again and continues instead of starting over. The job stops on its own at `SYOK_STOP_BY` (seconds since 1970, set by the workflow's first step; or `--stop-by`) so it can hand over before GitHub's time limit.
+- Every job adds a machine-readable run log to its comment and to the job summary (marked `<!-- syok-stats -->`): tool calls by type, refused re-reads, repeated calls, compactions, failed edits, test runs, provider switches, steps, tokens and why it ended. `syok -p ... --stats-file <path>` writes the same log as JSON.
 - `testWorkflow`: a workflow file in `.github/workflows` that has `on: workflow_dispatch`. Pull requests opened with the job's token do not start your other workflows, so after pushing the job runs `gh workflow run <file> --ref <branch>` and says so in its comment. If that fails, the comment says why; the job does not fail. Needs `actions: write` in the workflow's permissions (included by `syok github-action`; add it by hand to an older `syok.yml`).
 - The flags `--model` and `--max-steps` on `syok action` win over these settings.
 

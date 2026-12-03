@@ -6,7 +6,7 @@ import { runParallel, describeParallel, requestProblem, cleanNames, workerLimit 
 import { join, resolve, relative, sep } from "node:path";
 import { agentSystem } from "./agents.ts";
 import { getConfine, confineHint } from "./confine.ts";
-import { toolDefs, makeCtx, runTool, undoAll, READONLY, runCheckCommand, commandTimeout, type Ctx } from "./tools.ts";
+import { toolDefs, makeCtx, runTool, undoAll, READONLY, runCheckCommand, commandTimeout, TEST_RE, type Ctx } from "./tools.ts";
 import { projectCheck, worthChecking } from "./checks.ts";
 import { allowCommand } from "./perm.ts";
 import { runHooks } from "./hooks.ts";
@@ -39,7 +39,9 @@ Rules:
 export const SYSTEM_GENERAL = SYSTEM.replace(/You are specialised for programming:.*?and stop\./, "You help with any task that can be done in a terminal: programming, scripts, data and file work, system setup, long-running jobs and automation. If asked for something that cannot be done with these tools, say so briefly.").replace("a careful senior software engineer", "a careful senior engineer and terminal operator");
 
 export interface Msg { role: string; content?: any; tool_calls?: any[]; tool_call_id?: string; name?: string }
-export interface Result { summary: string; steps: number; tokens: number; touched: string[]; stopped: string; messages: Msg[]; ranTests: boolean; routes: Route[]; commands: number; declined: number; usage: Usage; check?: { command: string; passed: boolean | null }; /** The main agent's todo list at the end (empty when it kept none). */ todos?: TodoItem[] }
+/** The weakness log of one run (decision 24): what the AI did and how the run ended, so the next fix can be chosen from data. */
+export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number }
+export interface Result { stats?: RunStats; summary: string; steps: number; tokens: number; touched: string[]; stopped: string; messages: Msg[]; ranTests: boolean; routes: Route[]; commands: number; declined: number; usage: Usage; check?: { command: string; passed: boolean | null }; /** The main agent's todo list at the end (empty when it kept none). */ todos?: TodoItem[] }
 /** What one run used: tokens sent (input) and written (output), and how many steps each provider answered. */
 export interface Usage { input: number; output: number; total: number; steps: number; by: Record<string, { steps: number; input: number; output: number }> }
 export const emptyUsage = (): Usage => ({ input: 0, output: 0, total: 0, steps: 0, by: {} });
@@ -80,6 +82,11 @@ export interface Opts {
   root: string; task: string; base: string; key: string; model?: string; mode?: Mode; ask?: Asker; settings?: Settings;
   profile?: Profile; fetchImpl?: typeof fetch; log?: (s: string) => void; ctx?: Ctx; history?: Msg[]; signal?: AbortSignal;
   onToken?: (s: string) => void; system?: string;
+  /** Wall-clock time (milliseconds since 1970) at which the run stops on its own as "time_limit", so a job in GitHub
+   * Actions can push its work and hand over before the runner is killed (decision 24). Checked before every step. */
+  deadline?: number;
+  /** The clock used for deadline (tests). */
+  now?: () => number;
   /** A skill that needs commands is running: finishing without running any is sent back (twice at most). */
   mustRun?: boolean;
   /** Pictures (data: addresses) sent with the first message of this turn. */
@@ -122,8 +129,17 @@ export function readNote(name: string, args: any, c: string): string {
   else what = `${name} ${args.path || args.name || ""}`.trim();
   return `[old output shortened] ${what} (${all.length} lines, ${c.length} characters). First lines:\n${head}\n... (you saw the rest earlier; read it again only if you need lines that are not shown here)`;
 }
-/** After this many reads refused as repeats, the run stops as stuck (the same stop as the loop guard's). */
-export const REREAD_STOP = 8;
+/** A refused repeat read no longer ends the run (decision 24; #410's run stopped after 8 refusals with its work unfinished).
+ * Every ESCALATE_EVERY refusals or identical calls in a row, the reply carries the read note again (path, range, first
+ * lines) and a one-line order to act instead of reading. */
+export const ESCALATE_EVERY = 4;
+/** The run stops as stuck only after this many actions in a row that made no progress (a refused repeat read or an
+ * identical repeated call; any edit, command or new read resets the count). 60 because: a refusal costs one short AI
+ * call (the reply is about 100 characters), so 60 of them cost well under 1% of a 1000-step budget; it gives the AI 15
+ * escalating "act now" notes first; and the longest burst seen in real runs (#404-#410) was 8, so a working run never
+ * comes near it, while a truly looping one is stopped within minutes instead of burning its 6 hours. */
+export const NO_PROGRESS_STOP = 60;
+export const ACT_NOW = "Stop reading. Act now: make the edit with edit_file or write_file, or run the tests with run_command, using what you already read.";
 /** Remembers what the AI already read in this run, so an identical read of something unchanged gets a short note
  * instead of the same content again (issue #404: one range was read 7 times). A read_file is "the same" when its
  * lines lie inside a range read before and the file's size and time are unchanged; a search, outline or symbol
@@ -132,6 +148,8 @@ export class ReadLedger {
   private reads: { rel: string; s: number; e: number; sig: string; step: number; msg: Msg; again: number }[] = [];
   private other = new Map<string, { step: number; epoch: number; msg: Msg; again: number }>();
   epoch = 0; refused = 0;
+  /** The read note (path, range, first lines) of what the latest refusal pointed back to. */
+  last = "";
   constructor(private root: string) {}
   private file(path: any): { rel: string; sig: string; n: number } | null {
     try {
@@ -150,13 +168,13 @@ export class ReadLedger {
       // Refuse only while a whole copy of the range is still in the chat. Once every copy was shortened or folded away
       // the AI no longer has the lines, so a refusal only sends it to cat/sed/base64 work-arounds (#405, #409 runs).
       const r = this.reads.findLast((x) => x.rel === f.rel && x.sig === f.sig && x.s <= s && x.e >= e && this.whole(x.msg, messages)); if (!r) return "";
-      this.refused++;
+      this.refused++; this.last = readNote("read_file", { path: f.rel, start_line: r.s, end_line: r.e }, String(r.msg.content));
       return `You already read ${f.rel} lines ${r.s}-${r.e} at step ${r.step}; it has not changed. Use what you read, or read a different range.`;
     }
     if (!READ_TOOLS.has(name)) return "";
     const o = this.other.get(name + JSON.stringify(args));
     if (!o || o.epoch !== this.epoch || !this.whole(o.msg, messages)) return "";
-    this.refused++;
+    this.refused++; this.last = readNote(name, args, String(o.msg.content));
     return `You already ran this ${name === "search" ? "search" : name} at step ${o.step}; nothing has changed since. Use what it returned, or try something different.`;
   }
   /** Record a result that was really sent. */
@@ -367,7 +385,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     const agent = ctx.agents?.find((a) => a.name === role);
     const explorer = !agent && role !== "worker";
     const child: Ctx = { ...ctx, depth: ctx.depth + 1, allowed: agent ? agent.allowed : explorer ? READONLY : undefined, images: [], pty: undefined }; // its own pictures: explorers run side by side
-    const r = await runAgent({ root: ctx.root, task, base: o.base, key: o.key, model, mode: ctx.mode, ask: ctx.ask, settings: ctx.settings, profile: { ...profile, maxSteps: Math.min(profile.maxSteps, 20) }, fetchImpl: f, log: (s) => log("  [" + role + "] " + s), ctx: child, system: agent ? agentSystem(agent) : explorer ? EXPLORER : WORKER, signal: o.signal  }).finally(() => child.pty?.stopAll()); // a helper's terminals end with it
+    const r = await runAgent({ root: ctx.root, task, base: o.base, key: o.key, model, mode: ctx.mode, ask: ctx.ask, settings: ctx.settings, profile: { ...profile, maxSteps: Math.min(profile.maxSteps, 20) }, fetchImpl: f, log: (s) => log("  [" + role + "] " + s), ctx: child, system: agent ? agentSystem(agent) : explorer ? EXPLORER : WORKER, signal: o.signal, deadline: o.deadline, now: o.now }).finally(() => child.pty?.stopAll()); // a helper's terminals end with it
     tokens += r.tokens; mergeUsage(usage, r.usage);
     return clip(`(${role} finished in ${r.steps} steps, ${r.stopped})\n${r.summary}`, 6000);
   };
@@ -384,7 +402,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       const askOne: Asker = (what, detail) => { const p = queue.then(() => ctx.ask(`[worker ${t.name}] ${what}`, detail)); queue = p.catch(() => {}); return p; };
       const child = makeCtx(root, ctx.mode, askOne, ctx.settings, profile); child.depth = ctx.depth + 1; child.workflowEdits = ctx.workflowEdits; child.mcp = ctx.mcp; child.web = ctx.web; child.webOk = ctx.webOk;
       try {
-        const w = await runAgent({ root, task: t.task, base: o.base, key: o.key, model, mode: ctx.mode, ask: askOne, settings: ctx.settings, profile: { ...profile, maxSteps: Math.min(profile.maxSteps, 30) }, fetchImpl: f, log: (s) => log(`  [${t.name}] ` + s), ctx: child, system: WORKER + PARALLEL_WORKER, signal: o.signal });
+        const w = await runAgent({ root, task: t.task, base: o.base, key: o.key, model, mode: ctx.mode, ask: askOne, settings: ctx.settings, profile: { ...profile, maxSteps: Math.min(profile.maxSteps, 30) }, fetchImpl: f, log: (s) => log(`  [${t.name}] ` + s), ctx: child, system: WORKER + PARALLEL_WORKER, signal: o.signal, deadline: o.deadline, now: o.now });
         tokens += w.tokens; mergeUsage(usage, w.usage); ctx.ran.commands += w.commands;
         return { summary: w.summary, steps: w.steps, stopped: w.stopped };
       } finally { child.bg.stopAll(); child.pty?.stopAll(); child.lsp?.stopAll(); }
@@ -430,17 +448,21 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     return true;
   };
   const ledger = new ReadLedger(ctx.root);
+  const clock = o.now || Date.now;
+  const st = { toolCalls: {} as Record<string, number>, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0 };
+  let idle = 0; // actions in a row that made no progress (refused repeat reads, identical calls)
   while (steps < profile.maxSteps) {
+    if (o.deadline && clock() >= o.deadline) { stopped = "time_limit"; summary = `Stopped: the time limit for this job is near (after ${steps} steps). The work so far is kept so the next job can continue it.`; break; }
     steps++;
-    if (compact(messages, profile)) log("(older tool output shortened to save room)");
+    if (compact(messages, profile)) { st.compactions++; log("(older tool output shortened to save room)"); }
     if (!o.noSummary && !summaryFailed && ctx.depth === 0 && messages.length > 12 && size(messages) > profile.compactAtChars * 2) {
       try {
         const r = await summarizeHistory(messages, (p) => askModel(o.base, o.key, model, p, f, o.signal), { todos: ctx.todos });
-        if (r.removed) { messages.splice(0, messages.length, ...r.messages); log("(the earlier conversation was summarized to save room)"); } else summaryFailed = true;
+        if (r.removed) { st.compactions++; messages.splice(0, messages.length, ...r.messages); log("(the earlier conversation was summarized to save room)"); } else summaryFailed = true;
       } catch (e: any) { summaryFailed = true; log("(could not summarize the chat: " + e.message + ")"); }
     }
     const maxMsgs = profile.maxMessages || 180;
-    { const fr = foldMessages(messages, { maxMessages: maxMsgs, keepRecent: profile.keepRecent, todos: ctx.todos }); if (fr.folded) { messages.splice(0, messages.length, ...fr.messages); log(`(${fr.folded} older messages folded into one note to stay under ${maxMsgs} messages)`); } }
+    { const fr = foldMessages(messages, { maxMessages: maxMsgs, keepRecent: profile.keepRecent, todos: ctx.todos }); if (fr.folded) { st.compactions++; messages.splice(0, messages.length, ...fr.messages); log(`(${fr.folded} older messages folded into one note to stay under ${maxMsgs} messages)`); } }
     let res: any;
     try { res = await chat(o.base, o.key, { model, messages, tools: toolDefs(ctx), tool_choice: "auto", temperature: profile.temperature }, f, o.signal, o.onToken, log); }
     catch (e: any) {
@@ -457,7 +479,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     recordCall(res.usage, res.__route, model); // the usage history ("syok usage"); token counts only
     // Say so when a different provider answers than the step before: this is Syok switching for you.
     const prov = res.__route?.provider || "";
-    if (prov && ctx.depth === 0) { if (lastProvider && prov !== lastProvider) log(describeSwitch(lastProvider, res.__route)); lastProvider = prov; }
+    if (prov && ctx.depth === 0) { if (lastProvider && prov !== lastProvider) { st.providerSwitches++; log(describeSwitch(lastProvider, res.__route)); } lastProvider = prov; }
     const msg = res.choices?.[0]?.message;
     if (!msg) throw new Error("The AI service returned no message.");
     // Some models (gpt-oss on Groq, for one) sometimes write the tool call as JSON text instead of a real tool call. Treat it as the call it was meant to be.
@@ -479,6 +501,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     let finished = false;
     for (let i = 0; i < calls.length; i++) {
       const tc = calls[i]; const name = tc.function?.name; const args = parsed[i];
+      if (name) st.toolCalls[name] = (st.toolCalls[name] || 0) + 1;
       if (args === null) { messages.push({ role: "tool", tool_call_id: tc.id, name, content: "Error: the tool arguments were not valid JSON. Send the call again with valid JSON." }); continue; }
       if (name === "finish") {
         messages.push({ role: "tool", tool_call_id: tc.id, name, content: "ok" });
@@ -491,11 +514,15 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       const sig = name + JSON.stringify(args); repeats = sig === lastSig ? repeats + 1 : 0; lastSig = sig;
       let out: string; let fresh = false;
       const again = repeats < 2 && !["delegate", "parallel_edit"].includes(name) ? ledger.check(name, args, messages) : "";
-      if (repeats >= 5) { stopped = "stuck"; summary = "Stopped: the AI kept repeating the same step."; finished = true; out = "stopped"; }
-      else if (repeats >= 2) out = "You have made this exact call several times with the same result. Try a different approach.";
-      else if (again) {
-        out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`);
-        if (ledger.refused >= REREAD_STOP) { stopped = "stuck"; summary = `Stopped: the AI kept re-reading what it had already read (${ledger.refused} times).`; finished = true; }
+      if (repeats >= 2 || again) {
+        // No progress: a refused repeat read or the same call again. Never a stop by itself (decision 24): every
+        // ESCALATE_EVERY in a row the AI gets the read note again and an order to act; only NO_PROGRESS_STOP in a row stops it.
+        idle++;
+        if (again) { out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`); }
+        else { st.duplicateCalls++; out = "You have made this exact call several times with the same result. Try a different approach."; }
+        if (idle % ESCALATE_EVERY === 0) { st.escalations++; out += "\n" + (again && ledger.last ? "What you read there:\n" + ledger.last + "\n" : "") + ACT_NOW; log(`[loop guard] ${idle} actions in a row without progress; told the AI to act`); }
+        // a helper has only 20-30 steps in all, so it is stopped sooner
+        if (idle >= (ctx.depth > 0 ? 6 : NO_PROGRESS_STOP)) { stopped = "stuck"; finished = true; summary = again ? `Stopped: the AI kept re-reading what it had already read (${idle} actions in a row without progress; ${ledger.refused} refused re-reads in all).` : `Stopped: the AI kept repeating the same step (${idle} actions in a row without progress).`; }
       }
       else if (name === "delegate") {
         if (ctx.depth > 0) out = "Error: helpers cannot delegate further.";
@@ -519,6 +546,12 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       }
       const reply: Msg = { role: "tool", tool_call_id: tc.id, name, content: out };
       messages.push(reply);
+      if (fresh) {
+        idle = 0;
+        if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && /^Error/.test(out)) st.failedEdits++;
+        if (name === "run_command" && TEST_RE.test(String(args.command || ""))) st.testRuns++;
+      }
+      if (name === "parallel_edit" && /^Error/.test(out)) st.failedEdits++;
       if (fresh) ledger.saw(name, args, out, steps, reply); else if (name === "delegate" || name === "parallel_edit") ledger.epoch++;
       if (finished) break;
     }
@@ -535,6 +568,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     }
   }
   if (!stopped) { stopped = "max_steps"; summary = `Stopped after ${profile.maxSteps} steps without finishing.`; }
-  return { summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [] };
+  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches };
+  return { stats, summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [] };
 }
 export { makeCtx, undoAll };

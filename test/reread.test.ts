@@ -103,11 +103,11 @@ test("a range whose every copy was shortened is served again, not refused (runs 
   expect(String(sent.messages.filter((m: any) => m.role === "tool")[8].content)).toContain("line 60");
 });
 
-test("repeated re-reads count toward the loop guard and stop a run that only re-reads", async () => {
+test("repeated re-reads count toward the loop guard and stop a run that only re-reads (after 60 in a row, decision 24)", async () => {
   const d = tmpProject({ "a.txt": lines(20), "b.txt": lines(20) });
   let n = 0; const ai = fakeAI([() => call("read_file", { path: n++ % 2 ? "b.txt" : "a.txt" })]);
-  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, profile: { ...DEFAULT, maxSteps: 30 } });
-  expect(r.stopped).toBe("stuck"); expect(r.steps).toBeLessThan(30);
+  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, profile: { ...DEFAULT, maxSteps: 100 } });
+  expect(r.stopped).toBe("stuck"); expect(r.steps).toBeLessThan(100);
   expect(r.summary).toMatch(/re-reading/);
 });
 

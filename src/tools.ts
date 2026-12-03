@@ -67,6 +67,8 @@ export const TOOLS = [
 
 export const WEB_TOOLS = new Set(["web_search", "web_fetch"]);
 export const PTY_TOOLS = new Set(["pty_start", "pty_send", "pty_read", "pty_stop"]);
+/** A command that runs tests or checks. */
+export const TEST_RE = /\b(test|pytest|unittest|jest|vitest|go test|cargo test|check)\b/;
 export const READONLY = new Set(["list_files", "read_file", "search", "find_files", "find_symbol", "outline", "peek_file", "lsp", "finish", "skill", "view_image"]);
 export function toolDefs(c: Ctx): any[] {
   let t: any[] = TOOLS.filter((x) => !c.allowed || c.allowed.has(x.function.name));
@@ -262,7 +264,7 @@ export async function runTool(c: Ctx, name: string, a: any): Promise<string> {
         const p = await allowCommand(c.mode, c.ask, cmd, c.settings);
         if (!p.ok) { c.ran.declined++; return "Not run. " + p.why; }
         c.ran.commands++;
-        if (/\b(test|pytest|unittest|jest|vitest|go test|cargo test|check)\b/.test(cmd)) c.ran.tests = true;
+        if (TEST_RE.test(cmd)) c.ran.tests = true;
         const secs = commandTimeout(c.settings, a.timeout_sec);
         return c.sandbox ? await c.sandbox(cmd, secs) : await sh(c, cmd, secs);
       }
