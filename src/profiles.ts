@@ -18,7 +18,12 @@ export const DEFAULT: Profile = {
 };
 // Small or free models run with short context, so compact earlier and keep outputs short.
 const SMALL: Partial<Profile> = { name: "small-context", compactAtChars: 40_000, keepRecent: 4, maxToolChars: 6_000, maxSteps: 50 };
+// Models with a 1M-token window (GLM-5.x on Workers AI: 1,048,576 tokens; syok-glm's free fallback Nemotron 3 Ultra: 1M). 400,000
+// characters is about 100k tokens, still inside a 128k model if the preset ever falls further back, and Syok trims to each model's
+// window anyway. Shortening less often also keeps the start of the chat unchanged, so the provider's cached-input price applies.
+const LONG: Partial<Profile> = { name: "long-context", compactAtChars: 400_000, keepRecent: 12 };
 const RULES: Array<[RegExp, Partial<Profile>]> = [
+  [/(syok-glm|glm-5)/i, LONG],
   [/(^|[-/:])(7b|8b|9b|3b|4b|1b|mini|nano|small|haiku|flash-lite)/i, SMALL],
   [/(qwen|llama|mistral|devstral|gemma|deepseek)/i, { name: "open-model", compactAtChars: 60_000, keepRecent: 5, maxToolChars: 8_000 }],
 ];
