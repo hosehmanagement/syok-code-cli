@@ -39,7 +39,7 @@ test("loop guard: repeated identical calls get a warning, then a stop", async ()
   const d = tmpProject({ "a.txt": "x" });
   const same = call("read_file", { path: "a.txt" });
   const ai = fakeAI([same]);
-  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f });
+  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, profile: { ...DEFAULT, maxSteps: 100 } }); // decision 24: stuck after 60 in a row, not 5
   expect(r.stopped).toBe("stuck");
   expect(r.messages.some((m) => m.role === "tool" && /different approach/.test(String(m.content)))).toBe(true);
 });
