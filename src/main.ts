@@ -300,7 +300,7 @@ if (process.argv[2] === "action") {
       c.workflowEdits = { cloud: true }; // the cloud @syok job never edits workflow files, whatever the flags or settings
       c.web = { base, key, exaKey: process.env.EXA_API_KEY || undefined, state: {} };
       if (o.readOnly) c.allowed = READONLY;
-      const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x), deadline: stopBy || undefined });
+      const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x), deadline: stopBy || undefined, jobCheck: !o.readOnly });
       c.bg.stopAll(); c.pty?.stopAll();
       const open = (res.todos || []).filter((x: any) => x.status !== "done").map((x: any) => x.id + ". " + x.text).join("; ");
       if (res.stats) console.log("Run log: " + JSON.stringify(res.stats));
