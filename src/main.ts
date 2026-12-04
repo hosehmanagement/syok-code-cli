@@ -26,6 +26,12 @@ import { selfUpdate, sha256 } from "./update.ts";
 import { cleanupParallel } from "./parallel.ts";
 import { renderTodos } from "./todo.ts";
 
+// A failure that reaches the top (a refused AI call, a dropped connection) ends in one plain line and exit code 1: never a page of
+// minified source, a stack trace or Bun's crash notes (seen live on a Syok Bot computer, 4 Dec 2026). SYOK_DEBUG=1 keeps the stack.
+const plainFail = (e: any) => { if (process.env.SYOK_DEBUG === "1") console.error(e); else console.error("error: " + String(e?.message ?? e).split("\n")[0]); process.exit(1); };
+process.on("uncaughtException", plainFail);
+process.on("unhandledRejection", plainFail);
+
 function arg(n: string, d = "") { const i = process.argv.indexOf(n); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; }
 const has = (n: string) => process.argv.includes(n);
 const JSON_OUT = has("--json") || arg("--output-format") === "json";
