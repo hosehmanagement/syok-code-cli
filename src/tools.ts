@@ -171,12 +171,15 @@ export function reindentToFile(fileLines: string[], oldLines: string[], newText:
     }
     return l;
   });
-  // Safety net: a line whose words are unchanged must come out exactly as it was in the file.
+  // Safety net: a line the AI wrote exactly as it wrote a line of old_text (same words AND same indentation) is unchanged,
+  // so it comes out byte-for-byte as that line is in the file (this keeps tabs when the AI wrote spaces). The indentation
+  // must match too: a new nested "}" has the same words as the block's own "}" but is a different line, and must keep its depth.
   let fi = 0;
   for (let k = 0; k < out.length; k++) {
     if (blank(out[k])) continue;
-    const j = fileLines.findIndex((fl, idx) => idx >= fi && !blank(fl) && fl.trim() === out[k].trim());
-    if (j >= 0) { out[k] = lead(fileLines[j]) + out[k].trim(); fi = j + 1; }
+    const mine = newTextLines[k], words = mine.trim(), ind = lead(mine);
+    const j = oldLines.findIndex((ol, idx) => idx >= fi && idx < fileLines.length && !blank(ol) && ol.trim() === words && lead(ol) === ind && fileLines[idx].trim() === words);
+    if (j >= 0) { out[k] = lead(fileLines[j]) + words; fi = j + 1; }
   }
   return out.join("\n");
 }
@@ -299,7 +302,7 @@ export async function runTool(c: Ctx, name: string, a: any): Promise<string> {
         else {
           const f = c.profile.fuzzyEdit ? fuzzyFind(text, old) : null;
           if (!f) { const first = old.split("\n").find((l) => l.trim()) || ""; const at = first.trim() ? text.split("\n").findIndex((l) => l.includes(first.trim())) : -1; return `Error: old_text was not found in ${rel}.` + (at >= 0 ? ` A similar line exists at line ${at + 1}; read the file again and copy the text exactly.` : " Read the file again and copy the text exactly."); }
-            next = text.slice(0, f.start) + reindentToFile(f.fileLines, f.oldLines, a.new_text) + text.slice(f.end);
+          next = text.slice(0, f.start) + reindentToFile(f.fileLines, f.oldLines, a.new_text) + text.slice(f.end);
         }
         if (!(await allowEdit(c.mode, c.ask, rel, unifiedDiff(text, next, rel), c.workflowEdits))) return "The user did not allow this change.";
         snapshot(c, abs, rel); writeFileSync(abs, next); c.touched.add(rel);

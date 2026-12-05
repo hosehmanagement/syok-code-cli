@@ -127,3 +127,9 @@ test("undo restores edited and removes created files", async () => {
   expect(undoAll(c).sort()).toEqual(["a.txt", "b.txt"]);
   expect(readFileSync(join(d, "a.txt"), "utf8")).toBe("old"); expect(existsSync(join(d, "b.txt"))).toBe(false);
 });
+test("reindentToFile: a new nested closing brace keeps its own depth (it is not the block's own brace)", () => {
+  const f = ["  if (a) {", "    x();", "  }"], o = ["    if (a) {", "      x();", "    }"];
+  expect(reindentToFile(f, o, "    if (a) {\n      x();\n      if (b) {\n        y();\n      }\n    }")).toBe("  if (a) {\n    x();\n    if (b) {\n      y();\n    }\n  }");
+  // tabs in the file, spaces from the AI: unchanged lines keep their tabs byte-for-byte, the changed line is shifted
+  expect(reindentToFile(["\t\tx = 1", "\t\treturn x"], ["  x = 1", "  return x"], "  x = 2\n  return x")).toBe("\t\tx = 2\n\t\treturn x");
+});
