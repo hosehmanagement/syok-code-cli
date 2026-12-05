@@ -73,6 +73,11 @@ test("reindentToFile unit cases", () => {
   // Fault 2: a shallower line loses from the END of fileIndent exactly as much as it is shallower.
   expect(reindentToFile(["    x = 1;"], ["      x = 1;"], "      x = 2;\n    }\n  }")).toBe("    x = 2;\n  }\n}");
   expect(reindentToFile(["    x = 1;"], ["  x = 1;"], "  x = 2;\n}")).toBe("    x = 2;\n  }");
+  // new_text written in the file's own indentation (differs from old_text's): unchanged.
+  expect(reindentToFile(["    x = 1", "    return x"], ["  x = 1", "  return x"], "    x = 2\n    if y:\n        z = 3\n    return x"))
+    .toBe("    x = 2\n    if y:\n        z = 3\n    return x");
+  // newIndent matches neither oldIndent nor fileIndent: shift as in the first case.
+  expect(reindentToFile(["    a = 1;"], ["  a = 1;"], "        a = 2;")).toBe("          a = 2;");
 });
 test("protected files and secrets are refused", async () => {
   const { c } = mk({ ".env": "A=1" });

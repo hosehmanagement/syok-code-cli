@@ -149,15 +149,16 @@ export function reindentToFile(fileLines: string[], oldLines: string[], newText:
   }
   // Detect new_text's base indentation (first non-blank line).
   const newTextLines = newText.split("\n");
-  let newBaseIndent = "";
+  let newIndent = "";
   for (const l of newTextLines) {
-    if (!blank(l)) { newBaseIndent = lead(l); break; }
+    if (!blank(l)) { newIndent = lead(l); break; }
   }
-  // If new_text's base indentation already equals the file's, the AI wrote it at file depth: don't re-indent.
-  const useFileIndent = newBaseIndent === fileIndent;
+  // One decision for the whole new_text: shift every line unless the AI wrote new_text
+  // in the file's own indentation (and not in old_text's).
+  const shift = !(newIndent === fileIndent && newIndent !== oldIndent);
   const out = newTextLines.map((l) => {
     if (blank(l)) return l;
-    if (useFileIndent) return l;
+    if (!shift) return l;
     const ind = lead(l);
     if (ind.startsWith(oldIndent)) {
       return fileIndent + l.slice(oldIndent.length);
