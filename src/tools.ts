@@ -123,16 +123,65 @@ function walk(dir: string, root: string, out: string[] = [], limit = 5000): stri
 }
 function snapshot(c: Ctx, abs: string, rel: string) { if (!c.snapshots.has(rel)) c.snapshots.set(rel, existsSync(abs) ? readFileSync(abs, "utf8") : null); }
 function norm(s: string) { return s.split("\n").map((l) => l.replace(/\s+$/, "")).join("\n"); }
-function fuzzyFind(text: string, old: string): { start: number; end: number } | null {
+function fuzzyFind(text: string, old: string): { start: number; end: number; fileLines: string[]; oldLines: string[] } | null {
   const tl = text.split("\n"), ol = norm(old).split("\n").map((l) => l.trim());
-  while (ol.length && ol[ol.length - 1] === "") ol.pop();
+  const oldLines = norm(old).split("\n");
+  while (ol.length && ol[ol.length - 1] === "") { ol.pop(); oldLines.pop(); }
   if (!ol.length) return null;
   const hits: number[] = [];
   for (let i = 0; i + ol.length <= tl.length; i++) if (ol.every((l, k) => tl[i + k].trim() === l)) hits.push(i);
   if (hits.length !== 1) return null;
   const i = hits[0];
   const start = tl.slice(0, i).join("\n").length + (i ? 1 : 0);
-  return { start, end: start + tl.slice(i, i + ol.length).join("\n").length };
+  return { start, end: start + tl.slice(i, i + ol.length).join("\n").length, fileLines: tl.slice(i, i + ol.length), oldLines };
+}
+/**
+ * On the fuzzy path the AI's old_text/new_text may carry a different indentation from the file. Shift the indentation
+ * of new_text so it follows the file: deeper lines keep their extra depth, shallower lines lose the same amount, and
+ * any line whose words are unchanged comes out byte-for-byte as it was in the file.
+ */
+export function reindentToFile(fileLines: string[], oldLines: string[], newText: string): string {
+  const lead = (l: string) => /^[ \t]*/.exec(l)![0];
+  const blank = (l: string) => l.trim() === "";
+  let fileIndent = "", oldIndent = "";
+  for (let i = 0; i < fileLines.length && i < oldLines.length; i++) {
+    if (!blank(fileLines[i]) && !blank(oldLines[i])) { fileIndent = lead(fileLines[i]); oldIndent = lead(oldLines[i]); break; }
+  }
+  // Detect new_text's base indentation (first non-blank line).
+  const newTextLines = newText.split("\n");
+  let newIndent = "";
+  for (const l of newTextLines) {
+    if (!blank(l)) { newIndent = lead(l); break; }
+  }
+  // One decision for the whole new_text: shift every line unless the AI wrote new_text
+  // in the file's own indentation (and not in old_text's).
+  const shift = !(newIndent === fileIndent && newIndent !== oldIndent);
+  const out = newTextLines.map((l) => {
+    if (blank(l)) return l;
+    if (!shift) return l;
+    const ind = lead(l);
+    if (ind.startsWith(oldIndent)) {
+      return fileIndent + l.slice(oldIndent.length);
+    }
+    if (oldIndent.startsWith(ind)) {
+      // A shallower line loses from the END of fileIndent exactly as many characters as it is
+      // shallower than oldIndent (never below zero).
+      const shallowerBy = oldIndent.length - ind.length;
+      return fileIndent.slice(0, Math.max(0, fileIndent.length - shallowerBy)) + l.slice(ind.length);
+    }
+    return l;
+  });
+  // Safety net: a line the AI wrote exactly as it wrote a line of old_text (same words AND same indentation) is unchanged,
+  // so it comes out byte-for-byte as that line is in the file (this keeps tabs when the AI wrote spaces). The indentation
+  // must match too: a new nested "}" has the same words as the block's own "}" but is a different line, and must keep its depth.
+  let fi = 0;
+  for (let k = 0; k < out.length; k++) {
+    if (blank(out[k])) continue;
+    const mine = newTextLines[k], words = mine.trim(), ind = lead(mine);
+    const j = oldLines.findIndex((ol, idx) => idx >= fi && idx < fileLines.length && !blank(ol) && ol.trim() === words && lead(ol) === ind && fileLines[idx].trim() === words);
+    if (j >= 0) { out[k] = lead(fileLines[j]) + words; fi = j + 1; }
+  }
+  return out.join("\n");
 }
 
 export async function runTool(c: Ctx, name: string, a: any): Promise<string> {
@@ -253,7 +302,7 @@ export async function runTool(c: Ctx, name: string, a: any): Promise<string> {
         else {
           const f = c.profile.fuzzyEdit ? fuzzyFind(text, old) : null;
           if (!f) { const first = old.split("\n").find((l) => l.trim()) || ""; const at = first.trim() ? text.split("\n").findIndex((l) => l.includes(first.trim())) : -1; return `Error: old_text was not found in ${rel}.` + (at >= 0 ? ` A similar line exists at line ${at + 1}; read the file again and copy the text exactly.` : " Read the file again and copy the text exactly."); }
-          next = text.slice(0, f.start) + a.new_text + text.slice(f.end);
+          next = text.slice(0, f.start) + reindentToFile(f.fileLines, f.oldLines, a.new_text) + text.slice(f.end);
         }
         if (!(await allowEdit(c.mode, c.ask, rel, unifiedDiff(text, next, rel), c.workflowEdits))) return "The user did not allow this change.";
         snapshot(c, abs, rel); writeFileSync(abs, next); c.touched.add(rel);
