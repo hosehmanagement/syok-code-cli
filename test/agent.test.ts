@@ -1,8 +1,9 @@
 import { test, expect } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { runAgent, compact, loadInstructions, chatUrl, briefBody, retryTiming } from "../src/agent.ts";
+import { runAgent, compact, loadInstructions, chatUrl, briefBody, retryTiming, nearSig, NEAR_REPEAT_NOTE, NEAR_REPEAT_REFUSE, NEAR_REPEAT_TEXT, SYSTEM } from "../src/agent.ts";
 import { DEFAULT, pickProfile } from "../src/profiles.ts";
+import { makeCtx } from "../src/tools.ts";
 import { tmpProject, fakeAI, call } from "./helpers.ts";
 
 const base = "http://fake";
@@ -144,4 +145,90 @@ test("records which provider answered each step from the X-Syok headers", async 
   const f = (async () => { n++; return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "done" } }], usage: { total_tokens: 3 } }), { status: 200, headers: { "x-syok-provider": "claude", "x-syok-model": "claude-sonnet-5", "x-syok-attempts": "deepseek:server_error,claude:success" } }); }) as any;
   const r = await runAgent({ root: tmpProject({}), task: "t", base, key: "k", fetchImpl: f });
   expect(r.routes).toEqual([{ provider: "claude", model: "claude-sonnet-5", attempts: "deepseek:server_error,claude:success", details: "" }]);
+});
+
+// ---------- near-repeat guard (issue #64) ----------
+
+test("nearSig: heredoc body ignored, digits replaced, whitespace collapsed", () => {
+  const a = "cd /tmp/t; cat > run9.ts <<'EOF'\nimport x\nEOF\nbun run9.ts";
+  const b = "cd /tmp/t; cat > run10.ts <<'EOF'\nsomething else\nEOF";
+  expect(nearSig(a)).toBe(nearSig(b));
+  expect(nearSig(a)).toBe("cd /tmp/t; cat > run#.ts");
+  expect(nearSig("bun test ./test/a.test.ts")).not.toBe(nearSig("bun test ./test/b.test.ts"));
+  expect(nearSig("sleep 5")).toBe(nearSig("sleep 10"));
+  expect(nearSig("bun test ./test/a.test.ts")).toBe("bun test ./test/a.test.ts"); // no heredoc
+  expect(nearSig('cat <<"END" <<-"END2"')).toBe("cat"); // quoted, dashed heredoc start
+  expect(NEAR_REPEAT_NOTE).toBe(8); expect(NEAR_REPEAT_REFUSE).toBe(16);
+  expect(NEAR_REPEAT_TEXT).toContain("almost the same command");
+});
+
+test("SYSTEM tells the AI to report contradictions instead of inventing a rule", () => {
+  expect(SYSTEM).toContain("If the instructions you were given contradict each other, or doing what they say would break an existing test, do not invent a rule of your own to satisfy both: say so plainly in your answer, naming the instruction and the test, and leave that part undone.");
+});
+
+test("nearRepeats is part of the stats object the job comment shows", () => {
+  const { statsBlock } = require("../src/action.ts");
+  const s = { steps: 1, aiCalls: 1, tokens: 1, endReason: "finished", toolCalls: {}, refusedRepeats: 0, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0, nearRepeats: 3 };
+  expect(statsBlock(s as any)).toContain('"nearRepeats": 3');
+});
+
+/** A run_command runner that records what it ran and returns a fixed output. */
+function fakeRunner() {
+  const ran: string[] = [];
+  const ctx = makeCtx(tmpProject({}), "auto", async () => true, {}, DEFAULT);
+  ctx.sandbox = async (cmd) => { ran.push(cmd); return "done"; };
+  return { ran, ctx };
+}
+const scratch = (n: number) => `cd /tmp/t; cat > run${n}.ts <<'EOF'\nconsole.log(${n})\nEOF\nbun run${n}.ts`;
+
+test("8 near-identical scratch scripts: the 8th carries the note, all 8 ran", async () => {
+  const { ran, ctx } = fakeRunner();
+  const ai = fakeAI(Array.from({ length: 8 }, (_, i) => call("run_command", { command: scratch(i + 1) })).concat([call("finish", { summary: "ok" })]));
+  const r = await runAgent({ root: ctx.root, task: "t", base, key: "k", mode: "auto", fetchImpl: ai.f, ctx, profile: { ...DEFAULT, nudgeTests: false } });
+  expect(ran.length).toBe(8);
+  const outs = ai.seen.slice(1, 9).map((req: any) => req.messages.filter((m: any) => m.role === "tool").at(-1).content);
+  expect(outs.slice(0, 7).some((c: string) => c.includes(NEAR_REPEAT_TEXT))).toBe(false);
+  expect(outs[7].endsWith(NEAR_REPEAT_TEXT)).toBe(true);
+  expect(r.stats!.nearRepeats).toBe(1);
+});
+
+test("a successful edit between commands resets the near-repeat count", async () => {
+  const { ran, ctx } = fakeRunner();
+  writeFileSync(join(ctx.root, "a.txt"), "x\n");
+  const script: any[] = [];
+  for (let i = 0; i < 7; i++) script.push(call("run_command", { command: scratch(i + 1) }));
+  script.push(call("edit_file", { path: "a.txt", old_text: "x", new_text: "y" }));
+  for (let i = 7; i < 14; i++) script.push(call("run_command", { command: scratch(i + 1) }));
+  script.push(call("finish", { summary: "ok" }));
+  const ai = fakeAI(script);
+  const r = await runAgent({ root: ctx.root, task: "t", base, key: "k", mode: "auto", fetchImpl: ai.f, ctx, profile: { ...DEFAULT, nudgeTests: false } });
+  expect(ran.length).toBe(14);
+  const outs = ai.seen.map((req: any) => (req.messages.filter((m: any) => m.role === "tool").at(-1)?.content) || "").join("\n--\n");
+  expect(outs.includes(NEAR_REPEAT_TEXT)).toBe(false);
+  expect(r.stats!.nearRepeats).toBe(0);
+});
+
+test("the 16th near-identical command in a row is not run", async () => {
+  const { ran, ctx } = fakeRunner();
+  const ai = fakeAI(Array.from({ length: 16 }, (_, i) => call("run_command", { command: scratch(i + 1) })).concat([call("finish", { summary: "ok" })]));
+  const r = await runAgent({ root: ctx.root, task: "t", base, key: "k", mode: "auto", fetchImpl: ai.f, ctx, profile: { ...DEFAULT, nudgeTests: false } });
+  expect(ran.length).toBe(15); // the 16th was refused
+  const outs = ai.seen.slice(1, 17).map((req: any) => req.messages.filter((m: any) => m.role === "tool").at(-1).content);
+  expect(outs[15].startsWith("This command was not run.")).toBe(true);
+  expect(outs[15]).toContain(NEAR_REPEAT_TEXT);
+  expect(r.stats!.nearRepeats).toBe(9); // 8 notes (the 8th to the 15th) and one refusal (the 16th)
+});
+
+test("the same test command 20 times, each after an edit, never gets the note", async () => {
+  const { ran, ctx } = fakeRunner();
+  writeFileSync(join(ctx.root, "a.txt"), "x\n");;
+  const script: any[] = [];
+  for (let i = 0; i < 20; i++) { script.push(call("edit_file", { path: "a.txt", old_text: "x", new_text: "x" })); script.push(call("run_command", { command: "bun test ./test/a.test.ts" })); }
+  script.push(call("finish", { summary: "ok" }));
+  const ai = fakeAI(script);
+  const r = await runAgent({ root: ctx.root, task: "t", base, key: "k", mode: "auto", fetchImpl: ai.f, ctx, profile: { ...DEFAULT, nudgeTests: false } });
+  expect(ran.length).toBe(20);
+  const outs = ai.seen.map((req: any) => (req.messages.filter((m: any) => m.role === "tool").at(-1)?.content) || "").join("\n--\n");
+  expect(outs.includes(NEAR_REPEAT_TEXT)).toBe(false);
+  expect(r.stats!.nearRepeats).toBe(0);
 });
