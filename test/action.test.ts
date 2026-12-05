@@ -20,7 +20,7 @@ function repo(files: Record<string, string> = { "a.js": "module.exports = 1;\n" 
   return { remote, work };
 }
 const comment = (body: string, o: any = {}) => ({ action: "created", comment: { id: 77, body, user: { login: o.login ?? "lau", type: o.type ?? "User" }, author_association: o.assoc ?? "OWNER" }, issue: { number: o.number ?? 12, title: o.title ?? "Value is wrong", body: o.issueBody ?? "It should be 2.", user: { login: "reporter" }, ...(o.pr ? { pull_request: {} } : {}) } });
-function harness(ev: any, name: string, agent: (task: string, o: { readOnly: boolean }, work: string) => Promise<AgentOutcome> | AgentOutcome, o: { files?: Record<string, string>; env?: Record<string, string>; gh?: (args: string[]) => { code: number; out: string } | undefined; prBranch?: string } = {}) {
+function harness(ev: any, name: string, agent: (task: string, o: { readOnly: boolean }, work: string) => Promise<AgentOutcome> | AgentOutcome, o: { files?: Record<string, string>; env?: Record<string, string>; gh?: (args: string[]) => { code: number; out: string } | undefined; prBranch?: string; options?: any; wait?: () => void } = {}) {
   const r = repo(o.files); const evFile = join(tmpDir("ev-"), "event.json"); writeFileSync(evFile, JSON.stringify(ev));
   if (o.prBranch) { git(r.work, "checkout", "-q", "-b", o.prBranch); writeFileSync(join(r.work, "pr.txt"), "pr work\n"); git(r.work, "add", "-A"); git(r.work, "commit", "-qm", "pr work"); git(r.work, "push", "-q", "-u", "origin", o.prBranch); git(r.work, "checkout", "-q", "main"); }
   const ghCalls: string[][] = []; const bodies: string[] = []; const tasks: string[] = []; const logs: string[] = [];
@@ -34,7 +34,7 @@ function harness(ev: any, name: string, agent: (task: string, o: { readOnly: boo
     if (args[0] === "pr" && args[1] === "create") return { code: 0, out: "https://github.com/me/app/pull/99\n" };
     return { code: 0, out: "" };
   };
-  const go = () => runAction({ run, log: (s) => logs.push(s), root: r.work, env: { GITHUB_EVENT_NAME: name, GITHUB_EVENT_PATH: evFile, GITHUB_REPOSITORY: "me/app", SYOK_BASE_URL: "https://me.example", SYOK_API_KEY: "syk_x", ...(o.env || {}) }, agent: async (task, opt) => { tasks.push(task); return agent(task, opt, r.work); } });
+    const go = () => runAction({ run, log: (s) => logs.push(s), root: r.work, env: { GITHUB_EVENT_NAME: name, GITHUB_EVENT_PATH: evFile, GITHUB_REPOSITORY: "me/app", SYOK_BASE_URL: "https://me.example", SYOK_API_KEY: "syk_x", ...(o.env || {}) }, agent: async (task, opt) => { tasks.push(task); return agent(task, opt, r.work); }, ...(o.options ? { options: o.options } : {}), ...(o.wait ? { wait: o.wait } : {}) });
   return { ...r, go, ghCalls, bodies, tasks, logs };
 }
 const edit = (file: string, text: string, summary = "Set the value to 2 and ran the tests."): any => async (_t: string, _o: any, work: string) => { mkdirSync(join(work, file, ".."), { recursive: true }); writeFileSync(join(work, file), text); return { summary, stopped: "finished", touched: [file], usageLine: "3 AI calls, 2.0k tokens in, 100 out", check: { command: "npm run typecheck", passed: true } }; };
@@ -159,19 +159,25 @@ import { describeSwitch, scrubKeys } from "../src/agent.ts";
 
 test("A: .syok/settings.json action.model and action.maxSteps are used; maxSteps is clamped 10..100000 (decision 24); bad values are ignored with a log line; flags win", () => {
   const logs: string[] = []; const log = (s: string) => logs.push(s);
-  expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, log })).toEqual({ model: "syok-big", maxSteps: 90, testWorkflow: "", autoContinue: 0 });
-  expect(actionOptions({ settings: {}, log })).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0 });
+  expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, log })).toEqual({ model: "syok-big", maxSteps: 90, testWorkflow: "", autoContinue: 0, approveTests: false });
+  expect(actionOptions({ settings: {}, log })).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0, approveTests: false });
   expect(actionOptions({ settings: { action: { maxSteps: 5 } }, log }).maxSteps).toBe(10);
   expect(actionOptions({ settings: { action: { maxSteps: 999 } }, log }).maxSteps).toBe(999);
   expect(actionOptions({ settings: { action: { maxSteps: 500000 } }, log }).maxSteps).toBe(100000);
   logs.length = 0;
   const bad = actionOptions({ settings: { action: { model: 42, maxSteps: "lots", testWorkflow: "../evil.yml" } }, log });
-  expect(bad).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0 });
+  expect(bad).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0, approveTests: false });
   expect(logs.join("\n")).toContain("action.model"); expect(logs.join("\n")).toContain("action.maxSteps"); expect(logs.join("\n")).toContain("action.testWorkflow");
   expect(actionOptions({ settings: { action: { maxSteps: 12.5 } }, log }).maxSteps).toBeUndefined();
   expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, flagModel: "m2", flagMaxSteps: "200", log })).toMatchObject({ model: "m2", maxSteps: 200 }); // flags win, not clamped
   expect(actionOptions({ settings: { action: { testWorkflow: "test.yml" } }, log }).testWorkflow).toBe("test.yml");
-  expect(WORKFLOW).toContain(".syok/settings.json"); expect(WORKFLOW).toContain("maxSteps"); expect(WORKFLOW).toContain("testWorkflow");
+  expect(actionOptions({ settings: { action: { approveTests: true } }, log }).approveTests).toBe(true);
+  expect(actionOptions({ settings: { action: { approveTests: false } }, log }).approveTests).toBe(false);
+  expect(actionOptions({ settings: {}, log }).approveTests).toBe(false);
+  logs.length = 0;
+  expect(actionOptions({ settings: { action: { approveTests: "yes" } }, log }).approveTests).toBe(false);
+  expect(logs.join("\n")).toContain("action.approveTests");
+  expect(WORKFLOW).toContain(".syok/settings.json"); expect(WORKFLOW).toContain("maxSteps"); expect(WORKFLOW).toContain("testWorkflow"); expect(WORKFLOW).toContain("approveTests");
   expect(readFileSync(join(import.meta.dir, "..", "README.md"), "utf8")).toContain('"action"');
 });
 
@@ -210,8 +216,50 @@ test("D: action.testWorkflow is started with gh workflow run after the push; a f
   expect(r2.code).toBe(0); expect(good.bodies.at(-1)).toContain("I started the test workflow `test.yml`");
   expect(WORKFLOW).toContain("actions: write");
   // without the option no workflow is started
-  const none = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await none.go(); expect(none.ghCalls.some((c) => c[0] === "workflow")).toBe(false);
-});
+    const none = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await none.go(); expect(none.ghCalls.some((c) => c[0] === "workflow")).toBe(false);
+  });
+
+  // ---------- #59: approve the waiting normal test run on pull requests opened by the job ----------
+  const runsJson = (runs: any[]) => JSON.stringify({ total_count: runs.length, workflow_runs: runs });
+  const waitingRun = { id: 4242, conclusion: "action_required" };
+
+  test("#59: action.approveTests approves the waiting pull_request run and says so in the comment", async () => {
+    const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"), { options: { approveTests: true }, gh: (a) => {
+      if (a[0] === "api" && a[1]?.includes("actions/runs?")) return { code: 0, out: runsJson([waitingRun]) };
+      if (a[0] === "api" && a[1]?.includes("/approve")) return { code: 0, out: "{}" };
+    } });
+    const r = await h.go(); expect(r.code).toBe(0);
+    expect(h.ghCalls.some((c) => c[0] === "api" && c[1]?.includes("actions/runs?head_sha=") && c[1]?.includes("event=pull_request"))).toBe(true);
+    expect(h.ghCalls).toContainEqual(["api", "-X", "POST", "repos/me/app/actions/runs/4242/approve"]);
+    expect(h.bodies.at(-1)).toContain("I approved 1 waiting test run");
+  });
+
+  test("#59: a refused approve call does not fail the job; the comment gives the exact command", async () => {
+    const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"), { options: { approveTests: true }, gh: (a) => {
+      if (a[0] === "api" && a[1]?.includes("actions/runs?")) return { code: 0, out: runsJson([waitingRun]) };
+      if (a.join(" ").includes("/approve")) return { code: 1, out: "HTTP 403" };
+    } });
+    const r = await h.go(); expect(r.code).toBe(0);
+    expect(h.bodies.at(-1)).toContain("gh api -X POST repos/me/app/actions/runs/4242/approve");
+    expect(h.bodies.at(-1)).toContain("waiting for approval");
+  });
+
+  test("#59: no waiting run after all tries: no approve call, nothing added, the injected wait ran 5 times", async () => {
+    let waits = 0;
+    const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"), { options: { approveTests: true }, wait: () => waits++, gh: (a) => {
+      if (a[0] === "api" && a[1]?.includes("actions/runs?")) return { code: 0, out: runsJson([{ id: 1, conclusion: "success" }]) };
+    } });
+    const r = await h.go(); expect(r.code).toBe(0);
+    expect(waits).toBe(5);
+    expect(h.ghCalls.some((c) => c[0] === "api" && c[1]?.includes("/approve"))).toBe(false);
+    expect(h.bodies.at(-1)).not.toContain("waiting test run");
+  });
+
+  test("#59: without action.approveTests the actions/runs API is not called at all", async () => {
+    const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"));
+    await h.go();
+    expect(h.ghCalls.some((c) => c[0] === "api" && c[1]?.includes("actions/runs"))).toBe(false);
+  });
 
 test("#404: an answer-only run that hit the step limit is not reported as answered", async () => {
   const h = harness(comment("@syok explain"), "issue_comment", async () => ({ summary: "Stopped after 120 steps without finishing.", stopped: "max_steps", touched: [], steps: 120 }));
