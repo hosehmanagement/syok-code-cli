@@ -155,7 +155,10 @@ test("nearSig: heredoc body ignored, digits replaced, whitespace collapsed", () 
   expect(nearSig(a)).toBe(nearSig(b));
   expect(nearSig(a)).toBe("cd /tmp/t; cat > run#.ts");
   expect(nearSig("bun test ./test/a.test.ts")).not.toBe(nearSig("bun test ./test/b.test.ts"));
-  expect(nearSig("sleep 5")).toBe(nearSig("sleep 10"));
+  // only the number in a numbered FILE NAME is ignored; other numbers are part of the command
+  expect(nearSig("bun run9.ts")).toBe(nearSig("bun run10.ts")); expect(nearSig("python3 /tmp/x/ex100.py")).toBe("python3 /tmp/x/ex#.py");
+  expect(nearSig("sleep 5")).not.toBe(nearSig("sleep 10"));
+  expect(nearSig("sed -n 100,140p src/agent.ts")).not.toBe(nearSig("sed -n 140,180p src/agent.ts")); // paging through a file is not a repeat
   expect(nearSig("bun test ./test/a.test.ts")).toBe("bun test ./test/a.test.ts"); // no heredoc
   expect(nearSig('cat <<"END" <<-"END2"')).toBe("cat"); // quoted, dashed heredoc start
   expect(NEAR_REPEAT_NOTE).toBe(8); expect(NEAR_REPEAT_REFUSE).toBe(16);

@@ -147,13 +147,15 @@ export const NO_PROGRESS_STOP = 60;
 export const NEAR_REPEAT_NOTE = 8;
 export const NEAR_REPEAT_REFUSE = 16;
 export const NEAR_REPEAT_TEXT = "You have now run almost the same command several times without changing any file. Trying it again will not help. If the instructions contradict each other, or contradict an existing test, stop and say so plainly in your answer (name the instruction and the test). Otherwise change the code, or finish with what you have.";
-/** The "shape" of a shell command for the near-repeat guard: the text before a heredoc start, digits replaced with #,
- * whitespace collapsed. `cat > run9.ts <<'EOF' ...` and `cat > run10.ts <<'EOF' ...` share a nearSig. */
+/** The "shape" of a shell command for the near-repeat guard: the text before a heredoc start, the number in a numbered
+ * file name replaced with # (run9.ts, ex100.py), whitespace collapsed. `cat > run9.ts <<'EOF' ...` and
+ * `cat > run10.ts <<'EOF' ...` share a nearSig. Other numbers stay: reading a long file in pages
+ * (`sed -n 100,140p f`, then `sed -n 140,180p f`) is real work and must not look like a repeat. */
 export function nearSig(command: string): string {
   const c = String(command);
   const m = /<<-?\s*['"]?\w+/.exec(c); // a heredoc start: only the text before it counts (the body varies)
   const head = m ? c.slice(0, m.index) : c;
-  return head.replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
+  return head.replace(/([A-Za-z_][A-Za-z_-]*)\d+(?=\.[A-Za-z]\w*)/g, "$1#").replace(/\s+/g, " ").trim();
 }
 /** Tools that only look (issue #425: a job spent 608 of 823 steps reading). Once the act-now note has been given, these
  * are left out of the request, and a call to one is answered with READ_PAUSE_TEXT, until the AI edits a file or runs a
