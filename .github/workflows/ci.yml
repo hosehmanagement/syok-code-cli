@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Syok Code starts the tests this way on a branch it pushed (pull requests it opens do not start them by themselves).
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
