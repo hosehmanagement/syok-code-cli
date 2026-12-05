@@ -26,7 +26,7 @@ Rules:
 1. Explore first (list_files, search, find_files, read_file). Never guess file contents.
 2. Make the smallest change that fully solves the task. Match the existing style. Do not reformat unrelated code.
 3. Use edit_file for changes to existing files (old_text must be exact and unique). Use write_file only for new files.
-4. After changing code, run the project's tests or build with run_command and fix failures you caused. If there are no tests, run a quick check or say so. Every edit is followed by an automatic syntax check of that file, shown in the tool result: if it says FAILED, fix that first.
+4. After changing code, run the project's tests or build with run_command and fix failures you caused. If there are no tests, run a quick check or say so. Every edit is followed by an automatic syntax check of that file, shown in the tool result: if it says FAILED, fix that first. If the instructions you were given contradict each other, or doing what they say would break an existing test, do not invent a rule of your own to satisfy both: say so plainly in your answer, naming the instruction and the test, and leave that part undone.
 5. Never write secrets, tokens or keys into files. Do not touch .git, .env or key files. Files in .github/workflows are blocked unless the user switched on workflow edits; even then the user approves each edit, or allowed them for this one run on the command line (they control GitHub Actions and can read the repository's secrets), so change them only when the task needs it.
 6. If a tool says it was blocked or the user said no, do not try to get around it; explain and continue another way or finish.
 7. For big searches or reading many files, use delegate with role explorer so your own memory stays small; several explorers can run at once. Use a worker only for one self-contained change. When a job splits into two or more independent changes in different files, parallel_edit (when it is offered) runs a worker for each at the same time, each in its own copy of the project, and joins the results; afterwards run the tests on the joined result yourself. If the delegate tool lists helpers the user defined, prefer the one whose description fits the sub-task.
@@ -40,7 +40,7 @@ export const SYSTEM_GENERAL = SYSTEM.replace(/You are specialised for programmin
 
 export interface Msg { role: string; content?: any; tool_calls?: any[]; tool_call_id?: string; name?: string }
 /** The weakness log of one run (decision 24): what the AI did and how the run ended, so the next fix can be chosen from data. */
-export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number }
+export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number; nearRepeats: number }
 export interface Result { stats?: RunStats; summary: string; steps: number; tokens: number; touched: string[]; stopped: string; messages: Msg[]; ranTests: boolean; routes: Route[]; commands: number; declined: number; usage: Usage; check?: { command: string; passed: boolean | null }; /** The main agent's todo list at the end (empty when it kept none). */ todos?: TodoItem[] }
 /** What one run used: tokens sent (input) and written (output), and how many steps each provider answered. */
 export interface Usage { input: number; output: number; total: number; steps: number; by: Record<string, { steps: number; input: number; output: number }> }
@@ -141,6 +141,22 @@ export const ESCALATE_EVERY = 4;
  * escalating "act now" notes first; and the longest burst seen in real runs (#404-#410) was 8, so a working run never
  * comes near it, while a truly looping one is stopped within minutes instead of burning its 6 hours. */
 export const NO_PROGRESS_STOP = 60;
+/** Near-repeat commands (issue #64: a run made 203 nearly identical scratch scripts, each with a new number in its
+ * name, so the exact-repeat guard never fired). A run_command whose nearSig was seen this many times gets a note;
+ * at NEAR_REPEAT_REFUSE it is not run at all. Any successful edit clears the counts. */
+export const NEAR_REPEAT_NOTE = 8;
+export const NEAR_REPEAT_REFUSE = 16;
+export const NEAR_REPEAT_TEXT = "You have now run almost the same command several times without changing any file. Trying it again will not help. If the instructions contradict each other, or contradict an existing test, stop and say so plainly in your answer (name the instruction and the test). Otherwise change the code, or finish with what you have.";
+/** The "shape" of a shell command for the near-repeat guard: the text before a heredoc start, the number in a numbered
+ * file name replaced with # (run9.ts, ex100.py), whitespace collapsed. `cat > run9.ts <<'EOF' ...` and
+ * `cat > run10.ts <<'EOF' ...` share a nearSig. Other numbers stay: reading a long file in pages
+ * (`sed -n 100,140p f`, then `sed -n 140,180p f`) is real work and must not look like a repeat. */
+export function nearSig(command: string): string {
+  const c = String(command);
+  const m = /<<-?\s*['"]?\w+/.exec(c); // a heredoc start: only the text before it counts (the body varies)
+  const head = m ? c.slice(0, m.index) : c;
+  return head.replace(/([A-Za-z_][A-Za-z_-]*)\d+(?=\.[A-Za-z]\w*)/g, "$1#").replace(/\s+/g, " ").trim();
+}
 /** Tools that only look (issue #425: a job spent 608 of 823 steps reading). Once the act-now note has been given, these
  * are left out of the request, and a call to one is answered with READ_PAUSE_TEXT, until the AI edits a file or runs a
  * command (or READ_PAUSE_MAX steps pass). */
@@ -471,7 +487,8 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
   };
   const ledger = new ReadLedger(ctx.root);
   const clock = o.now || Date.now;
-  const st = { toolCalls: {} as Record<string, number>, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0 };
+  const st = { toolCalls: {} as Record<string, number>, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0, nearRepeats: 0 };
+  const nearCounts = new Map<string, number>(); // nearSig of run_command calls since the last successful edit (issue #64)
   let paused = 0; // steps left in a read pause (0 = reading allowed)
   let idle = 0; // actions in a row that made no progress (refused repeat reads, identical calls)
   const defs = () => paused > 0 ? toolDefs(ctx).filter((x: any) => !READ_PAUSE.has(x.function.name)) : toolDefs(ctx);
@@ -539,14 +556,20 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       }
       const sig = name + JSON.stringify(args); repeats = sig === lastSig ? repeats + 1 : 0; lastSig = sig;
       let out: string; let fresh = false;
+      // Near-repeat commands (issue #64): a run_command much like one already run since the last edit. At
+      // NEAR_REPEAT_NOTE the result carries a note; at NEAR_REPEAT_REFUSE it is not run at all and counts
+      // as no progress, like the exact-repeat case above.
+      const near = name === "run_command" ? (nearCounts.set(nearSig(String(args.command || "")), (nearCounts.get(nearSig(String(args.command || ""))) || 0) + 1), nearCounts.get(nearSig(String(args.command || "")))!) : 0;
+      const nearRefuse = name === "run_command" && near >= NEAR_REPEAT_REFUSE;
       const again = repeats < 2 && !["delegate", "parallel_edit"].includes(name) ? ledger.check(name, args, messages) : "";
       const held = !again && repeats < 2 && paused > 0 && READ_PAUSE.has(name) && ctx.depth === 0; // a new read while reading is paused
-      if (held || repeats >= 2 || again) {
+      if (held || repeats >= 2 || again || nearRefuse) {
         // No progress: a refused repeat read or the same call again. Never a stop by itself (decision 24): every
         // ESCALATE_EVERY in a row the AI gets the read note again and an order to act; only NO_PROGRESS_STOP in a row stops it.
         idle++;
         if (held) { out = READ_PAUSE_TEXT; log(`> ${name} (reading is paused until the AI acts)`); }
         else if (again) { out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`); }
+        else if (nearRefuse) { st.nearRepeats++; out = "This command was not run. " + NEAR_REPEAT_TEXT; log(`> run_command (near-repeat ${near} since the last edit; not run)`); }
         else { st.duplicateCalls++; out = "You have made this exact call several times with the same result. Try a different approach." + (paused > 0 && READ_PAUSE.has(name) ? "\n" + READ_PAUSE_TEXT : ""); }
         if (idle % ESCALATE_EVERY === 0) { if (ctx.depth === 0) paused = READ_PAUSE_MAX + 1; st.escalations++; out += "\n" + (again && ledger.last ? "What you read there:\n" + ledger.last + "\n" : "") + ACT_NOW; log(`[loop guard] ${idle} actions in a row without progress; told the AI to act`); }
         // a helper has only 20-30 steps in all, so it is stopped sooner
@@ -558,6 +581,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       } else if (name === "parallel_edit") {
         log(`> parallel_edit ${JSON.stringify(args).slice(0, 200)}`); out = await parallelEdit(args).catch((e) => "Error: " + (e?.message || e));
       } else {
+        if (name === "run_command" && near >= NEAR_REPEAT_NOTE) { st.nearRepeats++; log(`> run_command (near-repeat ${near} since the last edit)`); }
         if (name !== "todo") log(`> ${name} ${JSON.stringify(args).slice(0, 140)}`);
         const pre = await runHooks(hooks.PreToolUse, "PreToolUse", { tool: name, args, cwd: ctx.root }, ctx.root, name);
         if (pre.notice) log("[hook] " + pre.notice);
@@ -571,12 +595,14 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
           if (pre.context) out += "\n[hook] " + pre.context;
           if (post.context) out += "\n[hook] " + post.context;
         }
+        if (name === "run_command" && near >= NEAR_REPEAT_NOTE) out += "\n" + NEAR_REPEAT_TEXT;
       }
       const reply: Msg = { role: "tool", tool_call_id: tc.id, name, content: out };
       messages.push(reply);
       if (fresh) {
         idle = 0;
         if (!READ_PAUSE.has(name) && name !== "todo") paused = 0; // an edit or a command ends a read pause
+        if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && !/^Error/.test(out)) nearCounts.clear(); // a real edit: the near-repeat counts start over (issue #64)
         if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && /^Error/.test(out)) st.failedEdits++;
         if (name === "run_command" && TEST_RE.test(String(args.command || ""))) st.testRuns++;
       }
@@ -597,7 +623,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     }
   }
   if (!stopped) { stopped = "max_steps"; summary = `Stopped after ${profile.maxSteps} steps without finishing.`; }
-  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches };
+  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches, nearRepeats: st.nearRepeats };
   return { stats, summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [] };
 }
 export { makeCtx, undoAll };

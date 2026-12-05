@@ -124,7 +124,7 @@ test("4b: a provider switch and a compaction are counted", async () => {
 });
 
 test("4c: the stats block is machine-readable and goes to the job summary file", () => {
-  const stats = { steps: 3, aiCalls: 3, tokens: 30, endReason: "time_limit", toolCalls: { read_file: 2 }, refusedRepeats: 1, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0 };
+  const stats = { steps: 3, aiCalls: 3, tokens: 30, endReason: "time_limit", toolCalls: { read_file: 2 }, refusedRepeats: 1, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0, nearRepeats: 0 };
   const b = statsBlock(stats, { chain: 2 });
   expect(b).toContain(STATS_MARK);
   const json = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(b)![1]);
@@ -143,7 +143,7 @@ function repo() {
   return { remote, work };
 }
 const issueComment = { action: "created", comment: { id: 77, body: "@syok build the big feature", user: { login: "lau", type: "User" }, author_association: "OWNER" }, issue: { number: 12, title: "Big feature", body: "Change many files.", user: { login: "lau" } } };
-const STATS = { steps: 5, aiCalls: 5, tokens: 50, endReason: "time_limit", toolCalls: { edit_file: 1 }, refusedRepeats: 0, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0 };
+const STATS = { steps: 5, aiCalls: 5, tokens: 50, endReason: "time_limit", toolCalls: { edit_file: 1 }, refusedRepeats: 0, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0, nearRepeats: 0 };
 function harness(ev: any, name: string, out: Partial<AgentOutcome>, o: { autoContinue?: number; prBranch?: string; summaryFile?: string; edit?: boolean } = {}) {
   const r = repo(); const evFile = join(tmpDir("ev-"), "event.json"); writeFileSync(evFile, JSON.stringify(ev));
   if (o.prBranch) { git(r.work, "checkout", "-q", "-b", o.prBranch); writeFileSync(join(r.work, "pr.txt"), "earlier work\n"); git(r.work, "add", "-A"); git(r.work, "commit", "-qm", "earlier work"); git(r.work, "push", "-q", "-u", "origin", o.prBranch); git(r.work, "checkout", "-q", "main"); }
