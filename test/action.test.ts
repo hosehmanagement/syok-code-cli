@@ -216,8 +216,8 @@ test("D: action.testWorkflow is started with gh workflow run after the push; a f
   expect(r2.code).toBe(0); expect(good.bodies.at(-1)).toContain("I started the test workflow `test.yml`");
   expect(WORKFLOW).toContain("actions: write");
   // without the option no workflow is started
-    const none = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await none.go(); expect(none.ghCalls.some((c) => c[0] === "workflow")).toBe(false);
-  });
+  const none = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n")); await none.go(); expect(none.ghCalls.some((c) => c[0] === "workflow")).toBe(false);
+});
 
   // ---------- #59: approve the waiting normal test run on pull requests opened by the job ----------
   const runsJson = (runs: any[]) => JSON.stringify({ total_count: runs.length, workflow_runs: runs });
