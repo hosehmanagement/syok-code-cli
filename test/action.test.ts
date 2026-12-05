@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseEvent, buildTask, mentions, stripMention, runAction, writeWorkflow, WORKFLOW, WORKFLOW_PATH, MARK, type AgentOutcome } from "../src/action.ts";
+import { parseEvent, buildTask, mentions, stripMention, runAction, writeWorkflow, WORKFLOW, WORKFLOW_PATH, MARK, APPROVE_WAIT_MS, type AgentOutcome } from "../src/action.ts";
 import { realRun, type Run } from "../src/pr.ts";
 import { cleanEnv, SECRET_ENV } from "../src/shell.ts";
 import { makeCtx, runTool } from "../src/tools.ts";
@@ -255,11 +255,34 @@ test("D: action.testWorkflow is started with gh workflow run after the push; a f
     expect(h.bodies.at(-1)).not.toContain("waiting test run");
   });
 
-  test("#59: without action.approveTests the actions/runs API is not called at all", async () => {
-    const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"));
-    await h.go();
-    expect(h.ghCalls.some((c) => c[0] === "api" && c[1]?.includes("actions/runs"))).toBe(false);
-  });
+    test("#59: without action.approveTests the actions/runs API is not called at all", async () => {
+      const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"));
+      await h.go();
+      expect(h.ghCalls.some((c) => c[0] === "api" && c[1]?.includes("actions/runs"))).toBe(false);
+    });
+
+    test("#59: the default wait between tries is a real 5-second wait; an injected wait is the one called", async () => {
+      expect(APPROVE_WAIT_MS).toBe(5000);
+      let waits = 0;
+      const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"), { options: { approveTests: true }, wait: () => waits++, gh: (a) => {
+        if (a[0] === "api" && a[1]?.includes("actions/runs?")) return { code: 0, out: runsJson([{ id: 1, conclusion: "success" }]) };
+      } });
+      const r = await h.go(); expect(r.code).toBe(0);
+      expect(waits).toBe(5); // the injected wait ran, so the test did not really sleep
+    });
+
+    test("#59: on an issue the waiting-run lookup happens only after the pull request was created", async () => {
+      const h = harness(comment("@syok fix"), "issue_comment", edit("a.js", "module.exports = 2;\n"), { options: { approveTests: true }, gh: (a) => {
+        if (a[0] === "api" && a[1]?.includes("actions/runs?")) return { code: 0, out: runsJson([waitingRun]) };
+        if (a[0] === "api" && a[1]?.includes("/approve")) return { code: 0, out: "{}" };
+      } });
+      const r = await h.go(); expect(r.code).toBe(0);
+      const lookup = h.ghCalls.findIndex((c) => c[0] === "api" && c[1]?.includes("actions/runs?head_sha="));
+      const create = h.ghCalls.findIndex((c) => c[0] === "pr" && c[1] === "create");
+      expect(lookup).toBeGreaterThan(-1); expect(create).toBeGreaterThan(-1);
+      expect(lookup).toBeGreaterThan(create);
+    });
+
 
 test("#404: an answer-only run that hit the step limit is not reported as answered", async () => {
   const h = harness(comment("@syok explain"), "issue_comment", async () => ({ summary: "Stopped after 120 steps without finishing.", stopped: "max_steps", touched: [], steps: 120 }));

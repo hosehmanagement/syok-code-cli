@@ -79,17 +79,19 @@ const NO_SECRETS = [":(exclude).env", ":(exclude).env.*", ":(exclude)*.pem", ":(
 export const MAX_STEPS_CAP = 100000;
 /** The most follow-up jobs one request may chain (each can run up to 6 hours). */
 export const AUTO_CONTINUE_CAP = 20;
+/** How long the job really waits between tries of the waiting-run lookup, when no wait is injected (tests inject one). */
+export const APPROVE_WAIT_MS = 5000;
 export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSteps?: string; log: (s: string) => void }): { model: string; maxSteps: number | undefined; testWorkflow: string; autoContinue: number; approveTests: boolean } {
-    const a = o.settings && typeof o.settings.action === "object" && o.settings.action ? o.settings.action : {};
-    let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "", autoContinue = 0, approveTests = false;
+  const a = o.settings && typeof o.settings.action === "object" && o.settings.action ? o.settings.action : {};
+  let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "", autoContinue = 0, approveTests = false;
   if (a.autoContinue !== undefined) { if (typeof a.autoContinue === "number" && Number.isInteger(a.autoContinue)) autoContinue = Math.min(AUTO_CONTINUE_CAP, Math.max(0, a.autoContinue)); else o.log(`Ignored action.autoContinue in .syok/settings.json: it must be a whole number (0 to ${AUTO_CONTINUE_CAP}).`); }
   if (a.model !== undefined) { if (typeof a.model === "string" && /^[A-Za-z0-9._:\/-]{1,100}$/.test(a.model.trim())) model = a.model.trim(); else o.log("Ignored action.model in .syok/settings.json: it must be a model name (text)."); }
   if (a.maxSteps !== undefined) { if (typeof a.maxSteps === "number" && Number.isInteger(a.maxSteps)) maxSteps = Math.min(MAX_STEPS_CAP, Math.max(10, a.maxSteps)); else o.log(`Ignored action.maxSteps in .syok/settings.json: it must be a whole number (10 to ${MAX_STEPS_CAP}).`); }
-    if (a.testWorkflow !== undefined) { if (typeof a.testWorkflow === "string" && /^[A-Za-z0-9._-]+\.ya?ml$/.test(a.testWorkflow) && !a.testWorkflow.startsWith(".")) testWorkflow = a.testWorkflow; else o.log("Ignored action.testWorkflow in .syok/settings.json: it must be a workflow file name in .github/workflows, like test.yml."); }
-    if (a.approveTests !== undefined) { if (typeof a.approveTests === "boolean") approveTests = a.approveTests; else o.log("Ignored action.approveTests in .syok/settings.json: it must be true or false."); }
-    if (o.flagModel) model = o.flagModel;
-    if (o.flagMaxSteps) { const n = Math.floor(+o.flagMaxSteps); if (n > 0) maxSteps = n; }
-    return { model, maxSteps, testWorkflow, autoContinue, approveTests };
+  if (a.testWorkflow !== undefined) { if (typeof a.testWorkflow === "string" && /^[A-Za-z0-9._-]+\.ya?ml$/.test(a.testWorkflow) && !a.testWorkflow.startsWith(".")) testWorkflow = a.testWorkflow; else o.log("Ignored action.testWorkflow in .syok/settings.json: it must be a workflow file name in .github/workflows, like test.yml."); }
+  if (a.approveTests !== undefined) { if (typeof a.approveTests === "boolean") approveTests = a.approveTests; else o.log("Ignored action.approveTests in .syok/settings.json: it must be true or false."); }
+  if (o.flagModel) model = o.flagModel;
+  if (o.flagMaxSteps) { const n = Math.floor(+o.flagMaxSteps); if (n > 0) maxSteps = n; }
+  return { model, maxSteps, testWorkflow, autoContinue, approveTests };
 }
 /** Marks the weakness log in a comment, so a script can find it. */
 export const STATS_MARK = "<!-- syok-stats -->";
@@ -192,12 +194,12 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
       const c2 = say(`${out.summary}\n\nI made changes but could not save them (\`${c} ${a.filter((x) => !x.startsWith("user.") && x !== "-c").slice(0, 2).join(" ")}\` failed):\n\n\`\`\`\n${r.out.slice(0, 800)}\n\`\`\``);
       return { code: 1, did: "push failed", comment: c2, ...lim };
     }
-    }
-    const testNote = startTests(gh, d.options?.testWorkflow, t.isPr ? "" : branch, run, root, log);
-    const approveNote = d.options?.approveTests && env.GITHUB_REPOSITORY ? approveWaitingRuns(gh, run, root, env.GITHUB_REPOSITORY, log, d.wait || (() => {})) : "";
+  }
+  const testNote = startTests(gh, d.options?.testWorkflow, t.isPr ? "" : branch, run, root, log);
+  const approveNote = () => d.options?.approveTests && env.GITHUB_REPOSITORY ? approveWaitingRuns(gh, run, root, env.GITHUB_REPOSITORY, log, d.wait || (() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, APPROVE_WAIT_MS); })) : "";
   const unfinished = out.stopped !== "finished" && out.stopped !== "answered";
   const followUp = (pr: number): string => unfinished ? startFollowUp(gh, { pr, chain: chainNo + 1, limit: d.options?.autoContinue || 0, note: out.summary + (out.todos ? "\nOpen todo items: " + out.todos : ""), workflow: workflowFile(env), log }) : "";
-    if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + approveNote + followUp(t.number) + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
+  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + approveNote() + followUp(t.number) + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
   const bodyDir = mkdtempSync(join(tmpdir(), "syok-pr-")); const bodyFile = join(bodyDir, "body.md");
   let prUrl = "";
   try {
@@ -212,7 +214,7 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
   } finally { try { rmSync(bodyDir, { recursive: true, force: true }); } catch {} }
   const prNo = +((/\/pull\/(\d+)/.exec(prUrl) || [])[1] || 0);
   const more = prNo ? followUp(prNo) : unfinished && (d.options?.autoContinue || 0) > 0 ? "\n\nI could not start a follow-up job: the pull request number is unknown." : "";
-    const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + approveNote + more + (foot ? "\n\n" + foot : ""));
+  const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + approveNote() + more + (foot ? "\n\n" + foot : ""));
   return { code: 0, did: "opened pull request", pr: prUrl, comment: c, ...lim };
 }
 /** Approves the normal `pull_request` test run GitHub keeps waiting ("action_required") on pull requests opened or pushed to by
@@ -242,7 +244,7 @@ function startTests(gh: (a: string[]) => { code: number; out: string }, file: st
   if (!ref) return `\n\nI could not start the test workflow \`${file}\`: the branch name is unknown.`;
   const r = gh(["workflow", "run", file, "--ref", ref]);
   if (r.code) { log("Could not start the test workflow: " + r.out.slice(0, 300)); return `\n\nI could not start the test workflow \`${file}\` on \`${ref}\` (it needs \`on: workflow_dispatch\` and the job needs \`actions: write\`):\n\n\`\`\`\n${r.out.slice(0, 500)}\n\`\`\``; }
-    return `\n\nI started the test workflow \`${file}\` on \`${ref}\` (pull requests opened by this job get their normal test run only after a person approves it, which is why I started it myself).`;
+  return `\n\nI started the test workflow \`${file}\` on \`${ref}\` (pull requests opened by this job get their normal test run only after a person approves it, which is why I started it myself).`;
 }
 /** This job's own workflow file (from GITHUB_WORKFLOW_REF), which a follow-up job is started with; syok.yml when unknown. */
 function workflowFile(env: Record<string, string | undefined>): string {
