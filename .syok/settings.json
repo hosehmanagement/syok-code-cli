@@ -1,1 +1,1 @@
-{"check_command": "bun test ./test", "action": {"model": "syok-glm", "maxSteps": 100000, "testWorkflow": "ci.yml", "autoContinue": 10}}
+{"check_command": "bun test ./test", "action": {"model": "syok-glm", "maxSteps": 100000, "testWorkflow": "ci.yml", "autoContinue": 10, "approveTests": true}}
