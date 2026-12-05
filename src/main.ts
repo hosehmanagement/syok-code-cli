@@ -2,6 +2,7 @@
 import { createInterface } from "node:readline/promises";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { VERSION } from "./version.ts";
 import { join, resolve } from "node:path";
 import { runAgent, makeCtx, undoAll, askModel, type Msg , emptyUsage, mergeUsage, describeUsage, type Result } from "./agent.ts";
 import { sessionDiff } from "./tools.ts";
@@ -85,6 +86,7 @@ Checking your setup:
   syok lang                                    language helpers for this project: which are found, and the one line that installs a missing one
   syok doctor                                  check the address, the key, a real AI answer and the programs Syok Code uses
 Updating:
+  syok --version                               show which version this is (also: syok version, syok -V)
   syok update                                  get the newest Syok Code (checked before it replaces anything)
 Saved jobs (long scripts that keep running after you exit; the AI starts them with job_start):
   syok jobs                                    list them          syok logs <n> [--tail 4000]   read the end of the log
@@ -156,6 +158,7 @@ Extras (in <project>/.syok/settings.json):
   "mcpServers": { "name": { "url": "https://tools.example.com/mcp", "headers": { "Authorization": "Bearer \${MY_KEY}" } } }   hosted tool servers (MCP over HTTP); \${MY_KEY} is read from your environment
   "allow": ["npm run"], "deny": ["curl"]    command prefixes to always allow / block
 The AI can also delegate to helper agents (read-only explorers run in parallel) and run background jobs (dev servers).`;
+if (["--version", "-V", "version"].includes(process.argv[2] ?? "")) { console.log("Syok Code " + VERSION); process.exit(0); }
 if (has("--help") || has("-h")) { console.log(HELP); process.exit(0); }
 if (["plugin", "plugins", "sessions", "commands"].includes(process.argv[2] ?? "")) {
   const here = resolve(arg("--cwd", process.cwd())); const sub0 = process.argv[2]; const a = process.argv.slice(3).filter((x, i, all) => !x.startsWith("--") && !["--cwd", "--model"].includes(all[i - 1] ?? ""));
