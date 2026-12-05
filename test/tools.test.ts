@@ -50,6 +50,9 @@ test("fuzzy edit re-indents new_text to follow the file", async () => {
   const { d: d4, c: c4 } = mk({ "b.py": tabFile });
   await runTool(c4, "edit_file", { path: "b.py", old_text: "  x = 1\n  return x", new_text: "  x = 2\n  return x" });
   expect(readFileSync(join(d4, "b.py"), "utf8")).toBe("def f():\n\tif a:\n\t\tx = 2\n\t\treturn x\n");
+  const { d: d5, c: c5 } = mk({ "a.js": file });
+  await runTool(c5, "edit_file", { path: "a.js", old_text: "  x = 1;\n  return x;", new_text: "  x = 2;\n  if (y) {\n    z = 3;\n  }\n  return x;" });
+  expect(readFileSync(join(d5, "a.js"), "utf8")).toBe("function f() {\n  if (a) {\n    x = 2;\n    if (y) {\n      z = 3;\n    }\n    return x;\n  }\n}\n");
 });
 test("exact match writes new_text byte-for-byte", async () => {
   const { d, c } = mk({ "a.js": "const a = 1;\n" });
@@ -63,7 +66,13 @@ test("reindentToFile unit cases", () => {
   expect(reindentToFile(["    a = 1;"], ["  a = 1;"], "  a = 2;")).toBe("    a = 2;"); // deeper in file
   expect(reindentToFile(["  a = 1;"], ["    a = 1;"], "    a = 2;")).toBe("  a = 2;"); // shallower in file
   expect(reindentToFile(["  a = 1;", "  if x:"], ["    a = 1;", "    if x:"], "    a = 2;\n\n    if x:")).toBe("  a = 2;\n\n  if x:"); // blank line untouched
-  expect(reindentToFile(["    a = 1;"], ["      a = 1;"], "a = 2;")).toBe("  a = 2;"); // shallower than the file's whole indentation
+  expect(reindentToFile(["    a = 1;"], ["      a = 1;"], "a = 2;")).toBe("a = 2;"); // shallower than the file's whole indentation
+  // Fault 1: old_text shallower than the file must not leave already-deep lines untouched.
+  expect(reindentToFile(["    x = 1;", "    return x;"], ["  x = 1;", "  return x;"], "  x = 2;\n  if (y) {\n    z();\n  }\n  return x;"))
+    .toBe("    x = 2;\n    if (y) {\n      z();\n    }\n    return x;");
+  // Fault 2: a shallower line loses from the END of fileIndent exactly as much as it is shallower.
+  expect(reindentToFile(["    x = 1;"], ["      x = 1;"], "      x = 2;\n    }\n  }")).toBe("    x = 2;\n  }\n}");
+  expect(reindentToFile(["    x = 1;"], ["  x = 1;"], "  x = 2;\n}")).toBe("    x = 2;\n  }");
 });
 test("protected files and secrets are refused", async () => {
   const { c } = mk({ ".env": "A=1" });

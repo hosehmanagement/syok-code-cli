@@ -147,24 +147,26 @@ export function reindentToFile(fileLines: string[], oldLines: string[], newText:
   for (let i = 0; i < fileLines.length && i < oldLines.length; i++) {
     if (!blank(fileLines[i]) && !blank(oldLines[i])) { fileIndent = lead(fileLines[i]); oldIndent = lead(oldLines[i]); break; }
   }
-  const out = newText.split("\n").map((l) => {
+  // Detect new_text's base indentation (first non-blank line).
+  const newTextLines = newText.split("\n");
+  let newBaseIndent = "";
+  for (const l of newTextLines) {
+    if (!blank(l)) { newBaseIndent = lead(l); break; }
+  }
+  // If new_text's base indentation already equals the file's, the AI wrote it at file depth: don't re-indent.
+  const useFileIndent = newBaseIndent === fileIndent;
+  const out = newTextLines.map((l) => {
     if (blank(l)) return l;
+    if (useFileIndent) return l;
     const ind = lead(l);
     if (ind.startsWith(oldIndent)) {
-      // If old_text is shallower than the file but new_text already has file-level (or deeper) indentation,
-      // assume the AI wrote new_text relative to the file's indentation, not old_text's.
-      if (oldIndent.length < fileIndent.length && ind.length >= fileIndent.length) {
-        return l;
-      }
       return fileIndent + l.slice(oldIndent.length);
     }
     if (oldIndent.startsWith(ind)) {
-      // If old_text is deeper than the file, the "extra" indentation in old_text should not be
-      // subtracted again when new_text is shallower. Clamp removal to that extra amount.
+      // A shallower line loses from the END of fileIndent exactly as many characters as it is
+      // shallower than oldIndent (never below zero).
       const shallowerBy = oldIndent.length - ind.length;
-      const extra = Math.max(0, oldIndent.length - fileIndent.length);
-      const remove = oldIndent.length > fileIndent.length ? Math.min(shallowerBy, extra) : shallowerBy;
-      return fileIndent.slice(0, Math.max(0, fileIndent.length - remove)) + l.slice(ind.length);
+      return fileIndent.slice(0, Math.max(0, fileIndent.length - shallowerBy)) + l.slice(ind.length);
     }
     return l;
   });
