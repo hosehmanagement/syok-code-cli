@@ -302,7 +302,7 @@ if (process.argv[2] === "action") {
     else { setConfine(plan as any); console.log(process.platform === "linux" ? "(Commands run confined: they cannot write outside the project or see other programs and their keys.)" : "(Commands run confined: they cannot write outside the project or read folders that hold keys.)"); }
   }
   const r = await runAction({
-    options: { testWorkflow: aopt.testWorkflow, autoContinue: aopt.autoContinue }, run: realRun, log: (x) => console.log(x), env: { ...process.env, SYOK_BASE_URL: base, SYOK_API_KEY: key }, root: aroot,
+    options: { testWorkflow: aopt.testWorkflow, autoContinue: aopt.autoContinue, approveTests: aopt.approveTests }, run: realRun, log: (x) => console.log(x), env: { ...process.env, SYOK_BASE_URL: base, SYOK_API_KEY: key }, root: aroot,
     agent: async (task, o) => {
       const st = pluginSettings(aroot, readJson(join(aroot, ".syok", "settings.json"))); const pf = pickProfile(m, undefined, {}); if (aopt.maxSteps) pf.maxSteps = aopt.maxSteps;
       const c = makeCtx(aroot, "auto", async () => false, st, pf);

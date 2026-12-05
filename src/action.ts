@@ -61,7 +61,7 @@ export function buildTask(t: Trigger, trigger = "@syok"): string {
 }
 
 export interface AgentOutcome { /** The run's weakness log (decision 24). */ stats?: RunStats; /** Todo items still open, as text (for the follow-up job). */ todos?: string; summary: string; stopped: string; touched: string[]; /** Steps used (the limit, when stopped is "max_steps"). */ steps?: number; usageLine?: string; check?: { command: string; passed: boolean | null } }
-export interface ActionDeps { options?: { testWorkflow?: string; /** How many follow-up jobs an unfinished job may start in a chain (0 = none). */ autoContinue?: number }; run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
+export interface ActionDeps { options?: { testWorkflow?: string; /** How many follow-up jobs an unfinished job may start in a chain (0 = none). */ autoContinue?: number; /** Approve the normal test run GitHub keeps waiting on pull requests this job opens or pushes to (action.approveTests). */ approveTests?: boolean }; /** Replaces the wait between tries of the waiting-run lookup, so tests do not really sleep. */ wait?: () => void; run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
 export interface ActionResult { code: number; did: string; pr?: string; comment?: string; /** Set when the AI stopped at the step limit: how many steps it had. */ limit?: number }
 /** The words for a run that used all its steps (the job log and the issue or pull request comment say the same). */
 export const stepLimitText = (n?: number) => `stopped at the step limit (${n ?? "?"} steps) without finishing`;
@@ -79,16 +79,19 @@ const NO_SECRETS = [":(exclude).env", ":(exclude).env.*", ":(exclude)*.pem", ":(
 export const MAX_STEPS_CAP = 100000;
 /** The most follow-up jobs one request may chain (each can run up to 6 hours). */
 export const AUTO_CONTINUE_CAP = 20;
-export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSteps?: string; log: (s: string) => void }): { model: string; maxSteps: number | undefined; testWorkflow: string; autoContinue: number } {
+/** How long the job really waits between tries of the waiting-run lookup, when no wait is injected (tests inject one). */
+export const APPROVE_WAIT_MS = 5000;
+export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSteps?: string; log: (s: string) => void }): { model: string; maxSteps: number | undefined; testWorkflow: string; autoContinue: number; approveTests: boolean } {
   const a = o.settings && typeof o.settings.action === "object" && o.settings.action ? o.settings.action : {};
-  let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "", autoContinue = 0;
+  let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "", autoContinue = 0, approveTests = false;
   if (a.autoContinue !== undefined) { if (typeof a.autoContinue === "number" && Number.isInteger(a.autoContinue)) autoContinue = Math.min(AUTO_CONTINUE_CAP, Math.max(0, a.autoContinue)); else o.log(`Ignored action.autoContinue in .syok/settings.json: it must be a whole number (0 to ${AUTO_CONTINUE_CAP}).`); }
   if (a.model !== undefined) { if (typeof a.model === "string" && /^[A-Za-z0-9._:\/-]{1,100}$/.test(a.model.trim())) model = a.model.trim(); else o.log("Ignored action.model in .syok/settings.json: it must be a model name (text)."); }
   if (a.maxSteps !== undefined) { if (typeof a.maxSteps === "number" && Number.isInteger(a.maxSteps)) maxSteps = Math.min(MAX_STEPS_CAP, Math.max(10, a.maxSteps)); else o.log(`Ignored action.maxSteps in .syok/settings.json: it must be a whole number (10 to ${MAX_STEPS_CAP}).`); }
   if (a.testWorkflow !== undefined) { if (typeof a.testWorkflow === "string" && /^[A-Za-z0-9._-]+\.ya?ml$/.test(a.testWorkflow) && !a.testWorkflow.startsWith(".")) testWorkflow = a.testWorkflow; else o.log("Ignored action.testWorkflow in .syok/settings.json: it must be a workflow file name in .github/workflows, like test.yml."); }
+  if (a.approveTests !== undefined) { if (typeof a.approveTests === "boolean") approveTests = a.approveTests; else o.log("Ignored action.approveTests in .syok/settings.json: it must be true or false."); }
   if (o.flagModel) model = o.flagModel;
   if (o.flagMaxSteps) { const n = Math.floor(+o.flagMaxSteps); if (n > 0) maxSteps = n; }
-  return { model, maxSteps, testWorkflow, autoContinue };
+  return { model, maxSteps, testWorkflow, autoContinue, approveTests };
 }
 /** Marks the weakness log in a comment, so a script can find it. */
 export const STATS_MARK = "<!-- syok-stats -->";
@@ -193,9 +196,10 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
     }
   }
   const testNote = startTests(gh, d.options?.testWorkflow, t.isPr ? "" : branch, run, root, log);
+  const approveNote = () => d.options?.approveTests && env.GITHUB_REPOSITORY ? approveWaitingRuns(gh, run, root, env.GITHUB_REPOSITORY, log, d.wait || (() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, APPROVE_WAIT_MS); })) : "";
   const unfinished = out.stopped !== "finished" && out.stopped !== "answered";
   const followUp = (pr: number): string => unfinished ? startFollowUp(gh, { pr, chain: chainNo + 1, limit: d.options?.autoContinue || 0, note: out.summary + (out.todos ? "\nOpen todo items: " + out.todos : ""), workflow: workflowFile(env), log }) : "";
-  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + followUp(t.number) + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
+  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + approveNote() + followUp(t.number) + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
   const bodyDir = mkdtempSync(join(tmpdir(), "syok-pr-")); const bodyFile = join(bodyDir, "body.md");
   let prUrl = "";
   try {
@@ -210,17 +214,37 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
   } finally { try { rmSync(bodyDir, { recursive: true, force: true }); } catch {} }
   const prNo = +((/\/pull\/(\d+)/.exec(prUrl) || [])[1] || 0);
   const more = prNo ? followUp(prNo) : unfinished && (d.options?.autoContinue || 0) > 0 ? "\n\nI could not start a follow-up job: the pull request number is unknown." : "";
-  const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + more + (foot ? "\n\n" + foot : ""));
+  const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + approveNote() + more + (foot ? "\n\n" + foot : ""));
   return { code: 0, did: "opened pull request", pr: prUrl, comment: c, ...lim };
 }
-/** Starts the repository's test workflow on the pushed branch. Pull requests opened with the job's token do not start other workflows, but workflow_dispatch does. Never fails the job. */
+/** Approves the normal `pull_request` test run GitHub keeps waiting ("action_required") on pull requests opened or pushed to by
+ * this job's own token. Only when the repository owner set action.approveTests. Never fails the job; returns a note for the comment. */
+function approveWaitingRuns(gh: (a: string[]) => { code: number; out: string }, run: Run, root: string, repo: string, log: (s: string) => void, wait: () => void): string {
+  const sha = run("git", ["rev-parse", "HEAD"], root);
+  if (sha.code) { log("Could not read the pushed commit, so I did not look for waiting test runs."); return ""; }
+  let waiting: any[] = [];
+  for (let i = 0; i < 6 && waiting.length === 0; i++) {
+    if (i > 0) wait();
+    const r = gh(["api", `repos/${repo}/actions/runs?head_sha=${sha.out.trim()}&event=pull_request`]);
+    if (r.code) { log("Could not look for waiting test runs: " + r.out.slice(0, 300)); return ""; }
+    try { waiting = (JSON.parse(r.out).workflow_runs || []).filter((w: any) => w.conclusion === "action_required"); } catch { log("Could not read the list of test runs."); return ""; }
+  }
+  if (waiting.length === 0) return "";
+  const ids = waiting.slice(0, 10).map((w) => w.id);
+  let approved = 0, failed = 0;
+  for (const id of ids) { const r = gh(["api", "-X", "POST", `repos/${repo}/actions/runs/${id}/approve`]); if (r.code) failed++; else approved++; }
+  if (approved > 0) return `\n\nI approved ${approved} waiting test run${approved === 1 ? "" : "s"} on this pull request, so the normal tests are running.`;
+  return `\n\nThe normal test run on this pull request is waiting for approval and I am not allowed to approve it. A person with write access can start it with: \`gh api -X POST repos/${repo}/actions/runs/${ids[0]}/approve\` (or the "Approve and run" button on the pull request).`;
+}
+/** Starts the repository's test workflow on the pushed branch. Pull requests opened with the job's token get their normal test
+ * run only after a person approves it, which is why the job starts the test workflow itself (workflow_dispatch). Never fails the job. */
 function startTests(gh: (a: string[]) => { code: number; out: string }, file: string | undefined, branch: string, run: Run, root: string, log: (s: string) => void): string {
   if (!file) return "";
   let ref = branch; if (!ref) { const b = run("git", ["rev-parse", "--abbrev-ref", "HEAD"], root); ref = b.code ? "" : b.out.trim(); }
   if (!ref) return `\n\nI could not start the test workflow \`${file}\`: the branch name is unknown.`;
   const r = gh(["workflow", "run", file, "--ref", ref]);
   if (r.code) { log("Could not start the test workflow: " + r.out.slice(0, 300)); return `\n\nI could not start the test workflow \`${file}\` on \`${ref}\` (it needs \`on: workflow_dispatch\` and the job needs \`actions: write\`):\n\n\`\`\`\n${r.out.slice(0, 500)}\n\`\`\``; }
-  return `\n\nI started the test workflow \`${file}\` on \`${ref}\` (pull requests opened by this job do not start other workflows by themselves).`;
+  return `\n\nI started the test workflow \`${file}\` on \`${ref}\` (pull requests opened by this job get their normal test run only after a person approves it, which is why I started it myself).`;
 }
 /** This job's own workflow file (from GITHUB_WORKFLOW_REF), which a follow-up job is started with; syok.yml when unknown. */
 function workflowFile(env: Record<string, string | undefined>): string {
@@ -248,12 +272,13 @@ export const WORKFLOW = `name: Syok Code
 # - Only owners, members and collaborators of this repository can start it.
 # - The commands it runs are confined: they cannot write outside the checked-out project or read the keys of this job.
 # Needs two repository secrets (Settings > Secrets and variables > Actions): SYOK_BASE_URL and SYOK_API_KEY.
-# Optional, in .syok/settings.json: "action": {"model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml", "autoContinue": 0}
+# Optional, in .syok/settings.json: "action": {"model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml", "autoContinue": 0, "approveTests": false}
 #   model: which Syok model the job uses. maxSteps: how many steps before it stops (10 to 100000; default 40).
 #   autoContinue: when a job ends unfinished (time limit, stuck, step limit), it pushes its work to a draft pull request and
 #   starts this workflow again on it (workflow_dispatch) to continue, up to this many follow-up jobs (0 to 20; default 0).
 #   testWorkflow: a workflow in .github/workflows with "on: workflow_dispatch" that the job starts on its branch after pushing,
-#   because pull requests opened by this job do not start your other workflows by themselves.
+#   because pull requests opened by this job get their normal test run only after a person approves it.
+#   approveTests: true lets the job approve the normal test run GitHub keeps waiting on pull requests the job opened.
 # Unfinished work or a failing project check is opened as a draft pull request.
 # To let it open pull requests: Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
 on:
