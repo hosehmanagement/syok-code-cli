@@ -47,17 +47,22 @@ export function pluginDir(name: string, root: string, home = homedir()): string 
 export function pluginEnv(root: string, env: NodeJS.ProcessEnv, home = homedir()): NodeJS.ProcessEnv {
   const dirs = pluginDirs(root, home);
   if (!dirs.length) return env;
-  const shims = ensureShims(home);
+  const shims = ensureShims(home) || ensureShims(root, true);
   const win = process.platform === "win32", sep = win ? ";" : ":";
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
   const extra = [shims, ...dirs.map((d) => join(d, "bin")).filter((d) => existsSync(d))].filter(Boolean) as string[];
   // After the user's own PATH, as Claude Code does: a plugin can add commands but never replace git, node or anything already there.
   return { ...env, [pathKey]: [env[pathKey] || "", ...extra].filter(Boolean).join(sep), SYOK_PROJECT_DIR: root };
 }
-function ensureShims(home: string): string | null {
-  const dir = join(home, ".syok", "shims");
+/** Writes the cc-plugin-root helper into <base>/.syok/shims and returns that folder, or null when it cannot be written there.
+ *  Tried in the home folder first, then in the project: the home folder can be read-only (inside the confinement of a GitHub
+ *  job, for example), and the project folder is the one place confined commands can always see. In the project, the folder
+ *  gets its own .gitignore so the helper is never committed. */
+function ensureShims(base: string, inProject = false): string | null {
+  const dir = join(base, ".syok", "shims");
   try {
     mkdirSync(dir, { recursive: true });
+    if (inProject && !existsSync(join(dir, ".gitignore"))) writeFileSync(join(dir, ".gitignore"), "*\n");
     const sh = join(dir, "cc-plugin-root"), cmd = join(dir, "cc-plugin-root.cmd");
     // In Git Bash on Windows the project folder arrives as C:\\...; the printed path uses forward slashes throughout (C:/.../plugins/x),
     // which Git Bash, Node, Python and Windows itself all accept, instead of a mix of both kinds.
