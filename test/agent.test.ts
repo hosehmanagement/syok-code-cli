@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { runAgent, compact, loadInstructions, chatUrl, briefBody, retryTiming, nearSig, NEAR_REPEAT_NOTE, NEAR_REPEAT_REFUSE, NEAR_REPEAT_TEXT, SYSTEM } from "../src/agent.ts";
+import { runAgent, compact, loadInstructions, chatUrl, briefBody, retryTiming, nearSig, NEAR_REPEAT_NOTE, NEAR_REPEAT_REFUSE, NEAR_REPEAT_TEXT, SYSTEM, BUDGET_END, budgetSummary } from "../src/agent.ts";
 import { DEFAULT, pickProfile } from "../src/profiles.ts";
 import { makeCtx } from "../src/tools.ts";
 import { tmpProject, fakeAI, call } from "./helpers.ts";
@@ -49,6 +49,28 @@ test("stops at the step limit", async () => {
   let n = 0; const ai = fakeAI([() => call("search", { pattern: "q" + n++ })]);
   const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, profile: { ...DEFAULT, maxSteps: 4 } });
   expect(r.stopped).toBe("max_steps"); expect(r.steps).toBe(4);
+});
+test("stops when the job's budget of AI calls is used up", async () => {
+  const d = tmpProject({ "a.txt": "x" });
+  let n = 0; const ai = fakeAI([() => call("search", { pattern: "q" + n++ })]);
+  const c = makeCtx(d, "auto", async () => false, {}, DEFAULT); c.aiBudget = { limit: 5, used: 0 };
+  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, profile: { ...DEFAULT, maxSteps: 100 }, ctx: c });
+  expect(ai.seen.length).toBe(5); expect(c.aiBudget.used).toBe(5);
+  expect(r.stopped).toBe(BUDGET_END); expect(r.summary).toBe(budgetSummary(5));
+  expect(r.stats?.endReason).toBe("budget");
+  // without a budget the same AI runs to its normal end
+  const ai2 = fakeAI([() => call("search", { pattern: "q" + n++ })]);
+  const r2 = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai2.f, profile: { ...DEFAULT, maxSteps: 4 } });
+  expect(r2.stopped).toBe("max_steps"); expect(ai2.seen.length).toBe(4);
+});
+test("a helper's AI calls count towards the parent's budget", async () => {
+  const d = tmpProject({ "a.txt": "x" });
+  const ai = fakeAI([call("delegate", { role: "explorer", task: "look" }), call("finish", { summary: "ok" })]);
+  const c = makeCtx(d, "auto", async () => false, {}, DEFAULT); c.aiBudget = { limit: 50, used: 0 };
+  const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, ctx: c });
+  expect(r.stopped).toBe("finished");
+  expect(ai.seen.length).toBeGreaterThanOrEqual(3); // the parent made 2 calls, so the helper made at least one
+  expect(c.aiBudget.used).toBe(ai.seen.length); // every AI call, the helper's included, was counted once
 });
 test("retries a temporary server error", async () => {
   const d = tmpProject({});

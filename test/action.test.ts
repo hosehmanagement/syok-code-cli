@@ -159,14 +159,14 @@ import { describeSwitch, scrubKeys } from "../src/agent.ts";
 
 test("A: .syok/settings.json action.model and action.maxSteps are used; maxSteps is clamped 10..100000 (decision 24); bad values are ignored with a log line; flags win", () => {
   const logs: string[] = []; const log = (s: string) => logs.push(s);
-  expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, log })).toEqual({ model: "syok-big", maxSteps: 90, testWorkflow: "", autoContinue: 0, approveTests: false });
-  expect(actionOptions({ settings: {}, log })).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0, approveTests: false });
+  expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, log })).toEqual({ model: "syok-big", maxSteps: 90, testWorkflow: "", autoContinue: 0, approveTests: false, maxAiCalls: undefined });
+  expect(actionOptions({ settings: {}, log })).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0, approveTests: false, maxAiCalls: undefined });
   expect(actionOptions({ settings: { action: { maxSteps: 5 } }, log }).maxSteps).toBe(10);
   expect(actionOptions({ settings: { action: { maxSteps: 999 } }, log }).maxSteps).toBe(999);
   expect(actionOptions({ settings: { action: { maxSteps: 500000 } }, log }).maxSteps).toBe(100000);
   logs.length = 0;
   const bad = actionOptions({ settings: { action: { model: 42, maxSteps: "lots", testWorkflow: "../evil.yml" } }, log });
-  expect(bad).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0, approveTests: false });
+  expect(bad).toEqual({ model: "syok-coder", maxSteps: undefined, testWorkflow: "", autoContinue: 0, approveTests: false, maxAiCalls: undefined });
   expect(logs.join("\n")).toContain("action.model"); expect(logs.join("\n")).toContain("action.maxSteps"); expect(logs.join("\n")).toContain("action.testWorkflow");
   expect(actionOptions({ settings: { action: { maxSteps: 12.5 } }, log }).maxSteps).toBeUndefined();
   expect(actionOptions({ settings: { action: { model: "syok-big", maxSteps: 90 } }, flagModel: "m2", flagMaxSteps: "200", log })).toMatchObject({ model: "m2", maxSteps: 200 }); // flags win, not clamped
@@ -178,7 +178,17 @@ test("A: .syok/settings.json action.model and action.maxSteps are used; maxSteps
   expect(actionOptions({ settings: { action: { approveTests: "yes" } }, log }).approveTests).toBe(false);
   expect(logs.join("\n")).toContain("action.approveTests");
   expect(WORKFLOW).toContain(".syok/settings.json"); expect(WORKFLOW).toContain("maxSteps"); expect(WORKFLOW).toContain("testWorkflow"); expect(WORKFLOW).toContain("approveTests");
+  expect(WORKFLOW).toContain("maxAiCalls");
   expect(readFileSync(join(import.meta.dir, "..", "README.md"), "utf8")).toContain('"action"');
+});
+
+test("A2: action.maxAiCalls is read and clamped 100..100000; bad values are ignored with a log line; absent gives undefined", () => {
+  const logs: string[] = []; const log = (s: string) => logs.push(s);
+  expect(actionOptions({ settings: { action: { maxAiCalls: 1500 } }, log }).maxAiCalls).toBe(1500);
+  expect(actionOptions({ settings: { action: { maxAiCalls: 50 } }, log }).maxAiCalls).toBe(100);
+  expect(actionOptions({ settings: { action: { maxAiCalls: 500000 } }, log }).maxAiCalls).toBe(100000);
+  expect(actionOptions({ settings: {}, log }).maxAiCalls).toBeUndefined();
+  for (const bad of ["lots", 12.5, true]) { logs.length = 0; expect(actionOptions({ settings: { action: { maxAiCalls: bad } }, log }).maxAiCalls).toBeUndefined(); expect(logs.join("\n")).toContain("Ignored action.maxAiCalls in .syok/settings.json:"); }
 });
 
 test("B: a provider switch is logged with the router's attempt details, keys scrubbed, about 200 characters per provider", () => {
@@ -201,6 +211,18 @@ test("C: unfinished work or a failing project check opens a DRAFT pull request a
   expect(ok.ghCalls.find((c) => c[1] === "create")).not.toContain("--draft"); expect(ok.bodies[0]).not.toContain("Not finished");
   const onPr = harness(comment("@syok more", { pr: true, number: 5 }), "issue_comment", async (t, o, work) => ({ ...(await edit("pr.txt", "x\n")(t, o, work)), stopped: "max_steps" }), { prBranch: "feature/x" });
   await onPr.go(); expect(onPr.bodies.at(-1)).toStartWith("**Not finished**");
+});
+
+test("C2: a job that used its budget of AI calls opens a draft pull request and starts no follow-up job", async () => {
+  const budget = harness(comment("@syok big job"), "issue_comment", async (t, o, work) => ({ ...(await edit("a.js", "module.exports = 2;\n")(t, o, work)), stopped: "budget" }), { options: { autoContinue: 3, maxAiCalls: 1500 } });
+  expect(await budget.go()).toMatchObject({ did: "opened pull request" });
+  expect(budget.ghCalls.find((c) => c[1] === "create")!).toContain("--draft");
+  expect(budget.ghCalls.some((c) => c[0] === "workflow" && c[1] === "run")).toBe(false);
+  expect(budget.bodies.at(-1)).toContain("did not start a follow-up job");
+  expect(budget.bodies.at(-1)).toContain("To continue, write @syok continue on the pull request."); // the trigger word is written out, not left blank
+  const time = harness(comment("@syok big job"), "issue_comment", async (t, o, work) => ({ ...(await edit("a.js", "module.exports = 2;\n")(t, o, work)), stopped: "time_limit" }), { options: { autoContinue: 3 } });
+  await time.go();
+  expect(time.ghCalls.some((c) => c[0] === "workflow" && c[1] === "run")).toBe(true);
 });
 
 test("D: action.testWorkflow is started with gh workflow run after the push; a failure is explained and does not fail the job", async () => {
