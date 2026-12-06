@@ -342,3 +342,24 @@ test("cc-plugin-root in Git Bash on Windows prints one kind of slash; elsewhere 
   r = run(process.env.PATH!, "x"); expect(r.status).toBe(0); expect(r.stdout).toBe(join(home, ".syok", "plugins", "x") + "\n");
   r = run(process.env.PATH!, "nope"); expect(r.status).toBe(1); expect(r.stderr).toContain("no plugin called nope");
 });
+
+test("cc-plugin-root still works when the home folder cannot be written (inside a GitHub job): the helper goes into the project, git-ignored", () => {
+  // A file where the home folder's .syok would be: nothing can be written under it, on every system, without changing permissions.
+  const home = tmpProject({ ".syok": "not a folder" });
+  const root = tmpProject({ ".syok/plugins/demo/plugin.json": "{\"name\":\"demo\"}" });
+  const env = pluginEnv(root, { PATH: process.env.PATH }, home);
+  const shims = join(root, ".syok", "shims"), pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH")!;
+  expect(String(env[pathKey]).split(process.platform === "win32" ? ";" : ":")).toContain(shims);
+  expect(existsSync(join(shims, "cc-plugin-root"))).toBe(true); expect(existsSync(join(shims, "cc-plugin-root.cmd"))).toBe(true);
+  expect(readFileSync(join(shims, ".gitignore"), "utf8")).toBe("*\n"); // never committed with the project
+  if (process.platform === "win32") return;
+  const r = spawnSync("sh", [join(shims, "cc-plugin-root"), "demo"], { env: { PATH: process.env.PATH, SYOK_PROJECT_DIR: root, HOME: home }, encoding: "utf8" });
+  expect(r.status).toBe(0); expect(r.stdout).toBe(join(root, ".syok", "plugins", "demo") + "\n");
+});
+
+test("cc-plugin-root: when the home folder can be written, the helper stays there and the project gets no shims folder", () => {
+  const home = tmpProject({}); const root = tmpProject({ ".syok/plugins/demo/plugin.json": "{\"name\":\"demo\"}" });
+  pluginEnv(root, { PATH: process.env.PATH }, home);
+  expect(existsSync(join(home, ".syok", "shims", "cc-plugin-root"))).toBe(true);
+  expect(existsSync(join(root, ".syok", "shims"))).toBe(false);
+});

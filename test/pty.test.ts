@@ -2,15 +2,15 @@
 // The real-terminal tests skip on Windows (Bun has no pseudo-terminals there); the checks on text run everywhere.
 // With SYOK_REQUIRE_CONFINE=1 (the CI confinement job) the confined terminal test must really run, not skip.
 import { test, expect, afterAll } from "bun:test";
-import { writeFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { writeFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { Pty, keys, nextLine, stripAnsi, holdBack, bareShell, typedProblem, ptySupported, PTY_UNSUPPORTED } from "../src/pty.ts";
 import { makeCtx, runTool, toolDefs, READONLY } from "../src/tools.ts";
 import { planConfine, probeConfine, setConfine, type Confine } from "../src/confine.ts";
 import { DEFAULT } from "../src/profiles.ts";
 import { tmpProject } from "./helpers.ts";
+import { scratchBase } from "./scratch.ts";
 
 const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
 const HAVE = ptySupported();
@@ -242,7 +242,7 @@ await Bun.sleep(200); process.exit(0);`;
 // ---- inside the confinement (Linux bubblewrap, Mac sandbox-exec) ----
 test("confined: the terminal cannot write outside the project, and Ctrl-C still reaches the program", async () => {
   if (!HAVE) { console.log("  (skipped: no pseudo-terminals on " + process.platform + ")"); return; }
-  const base = realpathSync(mkdtempSync(join(homedir(), ".syok-pty-confine-test-")));
+  const base = scratchBase(".syok-pty-confine-test-"); // not the temp folder: see test/scratch.ts
   try {
     const proj = join(base, "proj"), outside = join(base, "outside"), fakeHome = join(base, "home");
     for (const x of [proj, outside, join(fakeHome, ".ssh")]) mkdirSync(x, { recursive: true });

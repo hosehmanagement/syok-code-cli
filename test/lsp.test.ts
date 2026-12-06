@@ -1,9 +1,8 @@
 // Language helpers: real language servers (TypeScript's and Python's, from this repository's dev dependencies) answering
 // about small real projects, plus a broken stand-in for the failure cases.
 import { test, expect, afterAll } from "bun:test";
-import { existsSync, readFileSync, writeFileSync, utimesSync, mkdtempSync, realpathSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, utimesSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { tmpProject, call } from "./helpers.ts";
 import { LspSet, LspClient, lspTool, detectLangs, findServer, describeLangs, lspAvailable, resetLspCache, LANGS, langOf, uriKey, applyTextEdits, badName } from "../src/lsp.ts";
@@ -11,6 +10,7 @@ import { makeCtx, toolDefs, runTool, undoAll, sessionDiff, READONLY } from "../s
 import { takeCheckpoint, rewindTo, type Checkpoint } from "../src/checkpoint.ts";
 import { planConfine, probeConfine, setConfine } from "../src/confine.ts";
 import { DEFAULT } from "../src/profiles.ts";
+import { scratchBase } from "./scratch.ts";
 
 // On Windows the starter file is .exe (bun) or .cmd (npm), whichever the package manager made.
 const bin = (n: string) => { const b = join(import.meta.dir, "..", "node_modules", ".bin", n); return process.platform === "win32" ? [".exe", ".cmd"].map((e) => b + e).find((p) => existsSync(p)) || b + ".cmd" : b; };
@@ -120,7 +120,7 @@ test("whole program: syok lang lists the project's languages (needs no key)", ()
 // A helper reads the project (and may load code from it), so under confinement it runs confined like the AI's commands.
 test("under confinement the helper still works, and runs inside the confinement", async () => {
   if (process.platform !== "linux" && process.platform !== "darwin") return;
-  const base = realpathSync(mkdtempSync(join(homedir(), ".syok-lsp-confine-"))); const d = join(base, "proj"); mkdirSync(join(d, "src"), { recursive: true });
+  const base = scratchBase(".syok-lsp-confine-"); /* not the temp folder: see test/scratch.ts */ const d = join(base, "proj"); mkdirSync(join(d, "src"), { recursive: true });
   try {
     writeFileSync(join(d, "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true, noEmit: true }, include: ["src"] })); writeFileSync(join(d, "src", "a.ts"), "export function greet(name: string): string { return name; }\nconst bad: number = greet(\"x\");\nexport { bad };\n");
     const plan = planConfine({ root: d }); const why = "problem" in plan ? plan.problem : probeConfine(plan);
