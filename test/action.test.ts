@@ -219,6 +219,7 @@ test("C2: a job that used its budget of AI calls opens a draft pull request and 
   expect(budget.ghCalls.find((c) => c[1] === "create")!).toContain("--draft");
   expect(budget.ghCalls.some((c) => c[0] === "workflow" && c[1] === "run")).toBe(false);
   expect(budget.bodies.at(-1)).toContain("did not start a follow-up job");
+  expect(budget.bodies.at(-1)).toContain("To continue, write @syok continue on the pull request."); // the trigger word is written out, not left blank
   const time = harness(comment("@syok big job"), "issue_comment", async (t, o, work) => ({ ...(await edit("a.js", "module.exports = 2;\n")(t, o, work)), stopped: "time_limit" }), { options: { autoContinue: 3 } });
   await time.go();
   expect(time.ghCalls.some((c) => c[0] === "workflow" && c[1] === "run")).toBe(true);

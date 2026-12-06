@@ -69,7 +69,8 @@ test("a helper's AI calls count towards the parent's budget", async () => {
   const c = makeCtx(d, "auto", async () => false, {}, DEFAULT); c.aiBudget = { limit: 50, used: 0 };
   const r = await runAgent({ root: d, task: "t", base, key: "k", fetchImpl: ai.f, ctx: c });
   expect(r.stopped).toBe("finished");
-  expect(c.aiBudget.used).toBeGreaterThanOrEqual(3); // the parent's calls plus the helper's
+  expect(ai.seen.length).toBeGreaterThanOrEqual(3); // the parent made 2 calls, so the helper made at least one
+  expect(c.aiBudget.used).toBe(ai.seen.length); // every AI call, the helper's included, was counted once
 });
 test("retries a temporary server error", async () => {
   const d = tmpProject({});
