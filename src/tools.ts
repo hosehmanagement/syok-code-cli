@@ -10,7 +10,7 @@ import type { Profile } from "./profiles.ts";
 import { unifiedDiff } from "./diff.ts";
 import { Bg } from "./bg.ts";
 import { Pty, ptySupported, PTY_UNSUPPORTED, bareShell, typedProblem } from "./pty.ts";
-import { startJob, jobLog, stopJob, describeJobs } from "./jobs.ts";
+import { startJob, jobLog, stopJob, describeJobs, jobInfo } from "./jobs.ts";
 import { webFetch, webSearch, checkUrl, hostOf, type WebDeps } from "./web.ts";
 import { quickCheck, quickLine } from "./checks.ts";
 import { agentsHint, loadAgents, type Agent } from "./agents.ts";
@@ -20,6 +20,19 @@ import { findSymbol, describeSymbol, outline as symbolOutline, describeOutline, 
 import { applyTodo, TODO_MAX_ITEMS, TODO_MAX_TEXT, type TodoItem } from "./todo.ts";
 import { peekFile, PEEK_MODES } from "./peek.ts";
 import { loadImage } from "./image.ts";
+
+/** Wait for a just-started job's first output: at least 700 ms, then keep checking every 100 ms while it prints nothing and still runs, at most 3000 ms in total. */
+export async function waitForFirstOutput(
+  hasOutput: () => boolean,
+  isRunning: () => boolean,
+  deps: { sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+): Promise<void> {
+  const sleep = deps.sleep || ((ms: number) => new Promise<void>((ok) => setTimeout(ok, ms)));
+  const now = deps.now || (() => Date.now());
+  const t0 = now();
+  await sleep(Math.min(700, 3000 - (now() - t0)));
+  while (now() - t0 < 3000 && !hasOutput() && isRunning()) await sleep(Math.min(100, 3000 - (now() - t0)));
+}
 
 /** Seconds a run_command may take: the AI's request, limited by the user's settings (default max 10 minutes, hard ceiling 24 hours). */
 export function commandTimeout(s: Settings, asked?: number): number {
@@ -323,7 +336,7 @@ export async function runTool(c: Ctx, name: string, a: any): Promise<string> {
         if (!p.ok) { c.ran.declined++; return "Not run. " + p.why; }
         c.ran.commands++;
         const id = c.bg.start(cmd, c.root);
-        await new Promise((ok) => setTimeout(ok, 700));
+        await waitForFirstOutput(() => { const j = c.bg.jobs.get(id); return !!j && j.out.length > 0; }, () => { const j = c.bg.jobs.get(id); return !!j && j.code === null; });
         return `Started background job ${id}. Output so far:\n` + c.bg.output(id, 1500);
       }
       case "job_start": {
@@ -333,7 +346,7 @@ export async function runTool(c: Ctx, name: string, a: any): Promise<string> {
         c.ran.commands++;
         const mins = Math.max(0, Number(a.max_minutes) || 0);
         const id = startJob(c.root, cmd, Math.round(mins * 60));
-        await new Promise((ok) => setTimeout(ok, 700));
+        await waitForFirstOutput(() => { try { return statSync(join(c.root, ".syok", "jobs", String(id), "out.log")).size > 0; } catch { return false; } }, () => jobInfo(c.root, id)?.state === "running");
         return `Started saved job ${id}. It keeps running even if Syok Code exits. Log: .syok/jobs/${id}/out.log. Output so far:\n` + jobLog(c.root, id, 1500);
       }
       case "job_output": return a.id == null ? describeJobs(c.root) : jobLog(c.root, +a.id, a.tail || 4000);
