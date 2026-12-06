@@ -45,6 +45,9 @@ export interface Result { stats?: RunStats; summary: string; steps: number; toke
 /** What one run used: tokens sent (input) and written (output), and how many steps each provider answered. */
 export interface Usage { input: number; output: number; total: number; steps: number; by: Record<string, { steps: number; input: number; output: number }> }
 export const emptyUsage = (): Usage => ({ input: 0, output: 0, total: 0, steps: 0, by: {} });
+/** How a run ended when it used its budget of AI calls (action.maxAiCalls). */
+export const BUDGET_END = "budget";
+export const budgetSummary = (limit: number) => `Stopped: this job used its budget of ${limit} AI calls (action.maxAiCalls in .syok/settings.json) without finishing. The work so far is kept.`;
 export function addUsage(u: Usage, usage: any, route?: Route): void {
   const input = Number(usage?.prompt_tokens) || 0, output = Number(usage?.completion_tokens) || 0, total = Number(usage?.total_tokens) || input + output;
   u.input += input; u.output += output; u.total += total; u.steps++;
@@ -429,7 +432,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     let queue: Promise<unknown> = Promise.resolve(); // the workers' questions to the user, one at a time
     const r = await runParallel({ ctx, tasks, limit, log, runWorker: async (root, t) => {
       const askOne: Asker = (what, detail) => { const p = queue.then(() => ctx.ask(`[worker ${t.name}] ${what}`, detail)); queue = p.catch(() => {}); return p; };
-      const child = makeCtx(root, ctx.mode, askOne, ctx.settings, profile); child.depth = ctx.depth + 1; child.workflowEdits = ctx.workflowEdits; child.mcp = ctx.mcp; child.web = ctx.web; child.webOk = ctx.webOk;
+      const child = makeCtx(root, ctx.mode, askOne, ctx.settings, profile); child.depth = ctx.depth + 1; child.workflowEdits = ctx.workflowEdits; child.mcp = ctx.mcp; child.web = ctx.web; child.webOk = ctx.webOk; child.aiBudget = ctx.aiBudget;
       try {
         const w = await runAgent({ root, task: t.task, base: o.base, key: o.key, model, mode: ctx.mode, ask: askOne, settings: ctx.settings, profile: { ...profile, maxSteps: Math.min(profile.maxSteps, 30) }, fetchImpl: f, log: (s) => log(`  [${t.name}] ` + s), ctx: child, system: WORKER + PARALLEL_WORKER, signal: o.signal, deadline: o.deadline, now: o.now });
         tokens += w.tokens; mergeUsage(usage, w.usage); ctx.ran.commands += w.commands;
@@ -495,6 +498,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
   while (steps < profile.maxSteps) {
     if (paused > 0) paused--;
     if (o.deadline && clock() >= o.deadline) { stopped = "time_limit"; summary = `Stopped: the time limit for this job is near (after ${steps} steps). The work so far is kept so the next job can continue it.`; break; }
+    if (ctx.aiBudget && ctx.aiBudget.used >= ctx.aiBudget.limit) { stopped = BUDGET_END; summary = budgetSummary(ctx.aiBudget.limit); break; }
     steps++;
     if (compact(messages, profile)) { st.compactions++; log("(older tool output shortened to save room)"); }
     if (!o.noSummary && !summaryFailed && ctx.depth === 0 && messages.length > 12 && size(messages) > profile.compactAtChars * 2) {
@@ -518,6 +522,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     tokens += res.usage?.total_tokens || 0;
     if (res.__route) routes.push(res.__route);
     addUsage(usage, res.usage, res.__route);
+    if (ctx.aiBudget) ctx.aiBudget.used++;
     recordCall(res.usage, res.__route, model); // the usage history ("syok usage"); token counts only
     // Say so when a different provider answers than the step before: this is Syok switching for you.
     const prov = res.__route?.provider || "";

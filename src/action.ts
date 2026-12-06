@@ -61,7 +61,7 @@ export function buildTask(t: Trigger, trigger = "@syok"): string {
 }
 
 export interface AgentOutcome { /** The run's weakness log (decision 24). */ stats?: RunStats; /** Todo items still open, as text (for the follow-up job). */ todos?: string; summary: string; stopped: string; touched: string[]; /** Steps used (the limit, when stopped is "max_steps"). */ steps?: number; usageLine?: string; check?: { command: string; passed: boolean | null } }
-export interface ActionDeps { options?: { testWorkflow?: string; /** How many follow-up jobs an unfinished job may start in a chain (0 = none). */ autoContinue?: number; /** Approve the normal test run GitHub keeps waiting on pull requests this job opens or pushes to (action.approveTests). */ approveTests?: boolean }; /** Replaces the wait between tries of the waiting-run lookup, so tests do not really sleep. */ wait?: () => void; run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
+export interface ActionDeps { options?: { testWorkflow?: string; /** How many follow-up jobs an unfinished job may start in a chain (0 = none). */ autoContinue?: number; /** Approve the normal test run GitHub keeps waiting on pull requests this job opens or pushes to (action.approveTests). */ approveTests?: boolean; /** The most AI calls one job may make (action.maxAiCalls); unset = no budget. */ maxAiCalls?: number }; /** Replaces the wait between tries of the waiting-run lookup, so tests do not really sleep. */ wait?: () => void; run: Run; agent: (task: string, o: { readOnly: boolean }) => Promise<AgentOutcome>; log: (s: string) => void; env: Record<string, string | undefined>; root: string }
 export interface ActionResult { code: number; did: string; pr?: string; comment?: string; /** Set when the AI stopped at the step limit: how many steps it had. */ limit?: number }
 /** The words for a run that used all its steps (the job log and the issue or pull request comment say the same). */
 export const stepLimitText = (n?: number) => `stopped at the step limit (${n ?? "?"} steps) without finishing`;
@@ -79,19 +79,22 @@ const NO_SECRETS = [":(exclude).env", ":(exclude).env.*", ":(exclude)*.pem", ":(
 export const MAX_STEPS_CAP = 100000;
 /** The most follow-up jobs one request may chain (each can run up to 6 hours). */
 export const AUTO_CONTINUE_CAP = 20;
+/** The lowest and highest action.maxAiCalls: a safety net with a large number, not a small step limit (decision 24). */
+export const MIN_AI_CALLS = 100, MAX_AI_CALLS_CAP = 100000;
 /** How long the job really waits between tries of the waiting-run lookup, when no wait is injected (tests inject one). */
 export const APPROVE_WAIT_MS = 5000;
-export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSteps?: string; log: (s: string) => void }): { model: string; maxSteps: number | undefined; testWorkflow: string; autoContinue: number; approveTests: boolean } {
+export function actionOptions(o: { settings: any; flagModel?: string; flagMaxSteps?: string; log: (s: string) => void }): { model: string; maxSteps: number | undefined; testWorkflow: string; autoContinue: number; approveTests: boolean; maxAiCalls: number | undefined } {
   const a = o.settings && typeof o.settings.action === "object" && o.settings.action ? o.settings.action : {};
-  let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "", autoContinue = 0, approveTests = false;
+  let model = "syok-coder", maxSteps: number | undefined, testWorkflow = "", autoContinue = 0, approveTests = false, maxAiCalls: number | undefined;
   if (a.autoContinue !== undefined) { if (typeof a.autoContinue === "number" && Number.isInteger(a.autoContinue)) autoContinue = Math.min(AUTO_CONTINUE_CAP, Math.max(0, a.autoContinue)); else o.log(`Ignored action.autoContinue in .syok/settings.json: it must be a whole number (0 to ${AUTO_CONTINUE_CAP}).`); }
   if (a.model !== undefined) { if (typeof a.model === "string" && /^[A-Za-z0-9._:\/-]{1,100}$/.test(a.model.trim())) model = a.model.trim(); else o.log("Ignored action.model in .syok/settings.json: it must be a model name (text)."); }
   if (a.maxSteps !== undefined) { if (typeof a.maxSteps === "number" && Number.isInteger(a.maxSteps)) maxSteps = Math.min(MAX_STEPS_CAP, Math.max(10, a.maxSteps)); else o.log(`Ignored action.maxSteps in .syok/settings.json: it must be a whole number (10 to ${MAX_STEPS_CAP}).`); }
   if (a.testWorkflow !== undefined) { if (typeof a.testWorkflow === "string" && /^[A-Za-z0-9._-]+\.ya?ml$/.test(a.testWorkflow) && !a.testWorkflow.startsWith(".")) testWorkflow = a.testWorkflow; else o.log("Ignored action.testWorkflow in .syok/settings.json: it must be a workflow file name in .github/workflows, like test.yml."); }
   if (a.approveTests !== undefined) { if (typeof a.approveTests === "boolean") approveTests = a.approveTests; else o.log("Ignored action.approveTests in .syok/settings.json: it must be true or false."); }
+  if (a.maxAiCalls !== undefined) { if (typeof a.maxAiCalls === "number" && Number.isInteger(a.maxAiCalls)) maxAiCalls = Math.min(MAX_AI_CALLS_CAP, Math.max(MIN_AI_CALLS, a.maxAiCalls)); else o.log(`Ignored action.maxAiCalls in .syok/settings.json: it must be a whole number (${MIN_AI_CALLS} to ${MAX_AI_CALLS_CAP}).`); }
   if (o.flagModel) model = o.flagModel;
   if (o.flagMaxSteps) { const n = Math.floor(+o.flagMaxSteps); if (n > 0) maxSteps = n; }
-  return { model, maxSteps, testWorkflow, autoContinue, approveTests };
+  return { model, maxSteps, testWorkflow, autoContinue, approveTests, maxAiCalls };
 }
 /** Marks the weakness log in a comment, so a script can find it. */
 export const STATS_MARK = "<!-- syok-stats -->";
@@ -198,8 +201,10 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
   const testNote = startTests(gh, d.options?.testWorkflow, t.isPr ? "" : branch, run, root, log);
   const approveNote = () => d.options?.approveTests && env.GITHUB_REPOSITORY ? approveWaitingRuns(gh, run, root, env.GITHUB_REPOSITORY, log, d.wait || (() => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, APPROVE_WAIT_MS); })) : "";
   const unfinished = out.stopped !== "finished" && out.stopped !== "answered";
-  const followUp = (pr: number): string => unfinished ? startFollowUp(gh, { pr, chain: chainNo + 1, limit: d.options?.autoContinue || 0, note: out.summary + (out.todos ? "\nOpen todo items: " + out.todos : ""), workflow: workflowFile(env), log }) : "";
-  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + approveNote() + followUp(t.number) + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
+  // A job that used its budget of AI calls never starts a follow-up: one job may not use up the key's daily requests.
+  const budgetNote = out.stopped === "budget" && d.options?.maxAiCalls ? `\n\nThis job used its budget of ${d.options.maxAiCalls} AI calls (action.maxAiCalls in .syok/settings.json) without finishing, so I did not start a follow-up job: one job may not use up the key's daily requests. The work so far is on the draft pull request. To continue, write  continue on the pull request.` : "";
+  const followUp = (pr: number): string => unfinished && out.stopped !== "budget" ? startFollowUp(gh, { pr, chain: chainNo + 1, limit: d.options?.autoContinue || 0, note: out.summary + (out.todos ? "\nOpen todo items: " + out.todos : ""), workflow: workflowFile(env), log }) : "";
+  if (t.isPr) { const c = say(`${lead}${out.summary}\n\nI committed the changes to this pull request's branch.` + testNote + approveNote() + followUp(t.number) + budgetNote + (foot ? "\n\n" + foot : "")); return { code: 0, did: "pushed to pull request", comment: c, ...lim }; }
   const bodyDir = mkdtempSync(join(tmpdir(), "syok-pr-")); const bodyFile = join(bodyDir, "body.md");
   let prUrl = "";
   try {
@@ -213,8 +218,8 @@ export async function runAction(d: ActionDeps): Promise<ActionResult> {
     prUrl = (pr.out.match(/https:\/\/\S+/) || [""])[0];
   } finally { try { rmSync(bodyDir, { recursive: true, force: true }); } catch {} }
   const prNo = +((/\/pull\/(\d+)/.exec(prUrl) || [])[1] || 0);
-  const more = prNo ? followUp(prNo) : unfinished && (d.options?.autoContinue || 0) > 0 ? "\n\nI could not start a follow-up job: the pull request number is unknown." : "";
-  const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + approveNote() + more + (foot ? "\n\n" + foot : ""));
+  const more = prNo ? followUp(prNo) : unfinished && out.stopped !== "budget" && (d.options?.autoContinue || 0) > 0 ? "\n\nI could not start a follow-up job: the pull request number is unknown." : "";
+  const c = say(`${lead}${out.summary}\n\nI opened ${warn ? "a draft pull request (not ready to merge)" : "a pull request"} with the changes: ${prUrl || branch}` + testNote + approveNote() + more + budgetNote + (foot ? "\n\n" + foot : ""));
   return { code: 0, did: "opened pull request", pr: prUrl, comment: c, ...lim };
 }
 /** Approves the normal `pull_request` test run GitHub keeps waiting ("action_required") on pull requests opened or pushed to by
@@ -272,8 +277,9 @@ export const WORKFLOW = `name: Syok Code
 # - Only owners, members and collaborators of this repository can start it.
 # - The commands it runs are confined: they cannot write outside the checked-out project or read the keys of this job.
 # Needs two repository secrets (Settings > Secrets and variables > Actions): SYOK_BASE_URL and SYOK_API_KEY.
-# Optional, in .syok/settings.json: "action": {"model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml", "autoContinue": 0, "approveTests": false}
+# Optional, in .syok/settings.json: "action": {"model": "syok-coder", "maxSteps": 80, "testWorkflow": "test.yml", "autoContinue": 0, "approveTests": false, "maxAiCalls": 1500}
 #   model: which Syok model the job uses. maxSteps: how many steps before it stops (10 to 100000; default 40).
+#   maxAiCalls: the most AI calls one job may make (100 to 100000; no limit if left out). A job that reaches it stops, keeps its work on a draft pull request, and does not start a follow-up job.
 #   autoContinue: when a job ends unfinished (time limit, stuck, step limit), it pushes its work to a draft pull request and
 #   starts this workflow again on it (workflow_dispatch) to continue, up to this many follow-up jobs (0 to 20; default 0).
 #   testWorkflow: a workflow in .github/workflows with "on: workflow_dispatch" that the job starts on its branch after pushing,
