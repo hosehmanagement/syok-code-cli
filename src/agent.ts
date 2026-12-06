@@ -150,6 +150,11 @@ export const NO_PROGRESS_STOP = 60;
 export const NEAR_REPEAT_NOTE = 8;
 export const NEAR_REPEAT_REFUSE = 16;
 export const NEAR_REPEAT_TEXT = "You have now run almost the same command several times without changing any file. Trying it again will not help. If the instructions contradict each other, or contradict an existing test, stop and say so plainly in your answer (name the instruction and the test). Otherwise change the code, or finish with what you have.";
+/** A refused command asks for a written report (issue #76: 80 refusals, never a word about what was blocking). */
+export const REPORT_ASK = "Before you run anything else, reply with a short written report and no tool call: what you are trying to do, which instruction or test is blocking you, and what you will do next.";
+export const REPORT_THANKS = "Report noted. Now act on it: change the code, or call finish with what you have and the blocker you just described.";
+/** The heading the stop message gives to the AI's own last written words (issue #76: a stuck job's analysis never reached the person). */
+export const FINDINGS_HEADING = "What the AI had written before it stopped:";
 /** The "shape" of a shell command for the near-repeat guard: the text before a heredoc start, the number in a numbered
  * file name replaced with # (run9.ts, ex100.py), whitespace collapsed. `cat > run9.ts <<'EOF' ...` and
  * `cat > run10.ts <<'EOF' ...` share a nearSig. Other numbers stay: reading a long file in pages
@@ -494,6 +499,8 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
   const nearCounts = new Map<string, number>(); // nearSig of run_command calls since the last successful edit (issue #64)
   let paused = 0; // steps left in a read pause (0 = reading allowed)
   let idle = 0; // actions in a row that made no progress (refused repeat reads, identical calls)
+  let reportDue = false; // a refused command asked for a written report; the next text reply is it
+  let blockerReport = ""; // the most recent written report of what is blocking the AI
   const defs = () => paused > 0 ? toolDefs(ctx).filter((x: any) => !READ_PAUSE.has(x.function.name)) : toolDefs(ctx);
   while (steps < profile.maxSteps) {
     if (paused > 0) paused--;
@@ -535,6 +542,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     if (res.__streamed) o.onToken?.("\n"); else if (msg.content) log(String(msg.content));
     const calls = msg.tool_calls || [];
     if (!calls.length) {
+      if (reportDue && String(msg.content || "").trim()) { blockerReport = String(msg.content); reportDue = false; log("[loop guard] the AI wrote down what is blocking it"); messages.push({ role: "user", content: REPORT_THANKS }); continue; }
       if (profile.nudgeTests && !nudged && ctx.touched.size && !ctx.ran.tests) { nudged = true; messages.push({ role: "user", content: "You changed files but have not run any tests or checks. Run them now, or call finish and say why you could not." }); continue; }
       if (runGate()) continue;
       if (await checkGate()) continue;
@@ -574,7 +582,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
         idle++;
         if (held) { out = READ_PAUSE_TEXT; log(`> ${name} (reading is paused until the AI acts)`); }
         else if (again) { out = again; log(`> ${name} ${JSON.stringify(args).slice(0, 140)} (already read; not sent again)`); }
-        else if (nearRefuse) { st.nearRepeats++; out = "This command was not run. " + NEAR_REPEAT_TEXT; log(`> run_command (near-repeat ${near} since the last edit; not run)`); }
+        else if (nearRefuse) { st.nearRepeats++; out = "This command was not run. " + NEAR_REPEAT_TEXT + "\n" + REPORT_ASK; reportDue = true; log(`> run_command (near-repeat ${near} since the last edit; not run)`); }
         else { st.duplicateCalls++; out = "You have made this exact call several times with the same result. Try a different approach." + (paused > 0 && READ_PAUSE.has(name) ? "\n" + READ_PAUSE_TEXT : ""); }
         if (idle % ESCALATE_EVERY === 0) { if (ctx.depth === 0) paused = READ_PAUSE_MAX + 1; st.escalations++; out += "\n" + (again && ledger.last ? "What you read there:\n" + ledger.last + "\n" : "") + ACT_NOW; log(`[loop guard] ${idle} actions in a row without progress; told the AI to act`); }
         // a helper has only 20-30 steps in all, so it is stopped sooner
@@ -607,7 +615,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       if (fresh) {
         idle = 0;
         if (!READ_PAUSE.has(name) && name !== "todo") paused = 0; // an edit or a command ends a read pause
-        if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && !/^Error/.test(out)) nearCounts.clear(); // a real edit: the near-repeat counts start over (issue #64)
+        if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && !/^Error/.test(out)) { nearCounts.clear(); reportDue = false; } // a real edit: the near-repeat counts start over (issue #64)
         if ((name === "edit_file" || name === "write_file" || name === "parallel_edit") && /^Error/.test(out)) st.failedEdits++;
         if (name === "run_command" && TEST_RE.test(String(args.command || ""))) st.testRuns++;
       }
@@ -628,6 +636,12 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     }
   }
   if (!stopped) { stopped = "max_steps"; summary = `Stopped after ${profile.maxSteps} steps without finishing.`; }
+  // A job that stops without finishing still hands over what the AI had written (issue #76).
+  if (stopped === "stuck" || stopped === BUDGET_END || stopped === "max_steps" || stopped === "time_limit") {
+    const texts = messages.filter((m) => m.role === "assistant" && typeof m.content === "string" && m.content.trim()).map((m) => (m.content as string).trim());
+    const findings = blockerReport || texts.filter((t) => t.length >= 200).at(-1) || texts.at(-1) || "";
+    if (findings) summary += `\n\n${FINDINGS_HEADING}\n` + (findings.length > 4000 ? findings.slice(0, 4000) + "…" : findings);
+  }
   const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches, nearRepeats: st.nearRepeats };
   return { stats, summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [] };
 }
