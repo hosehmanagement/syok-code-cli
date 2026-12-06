@@ -1,7 +1,7 @@
 // Claude Code plugin marketplaces (for example terrylica/cc-skills) in Syok Code: listing, installing only the plugin's own
 // files, Claude's folder layout, ${CLAUDE_PLUGIN_ROOT} and friends, skills the AI opens by itself, and Claude-style hooks.
 import { test, expect } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { tmpProject, fakeAI, call } from "./helpers.ts";
@@ -12,6 +12,7 @@ import { loadAgents } from "../src/agents.ts";
 import { runHooks, claudeMatches, claudeInput } from "../src/hooks.ts";
 import { pluginSettings, listPlugins, pluginEnv } from "../src/plugins.ts";
 import { runAgent } from "../src/agent.ts";
+import { scratchBase } from "./scratch.ts";
 
 const node = "node";
 const j = (x: unknown) => JSON.stringify(x, null, 2);
@@ -315,7 +316,11 @@ test("commands the AI runs find cc-plugin-root and the plugins' bin folders; a b
   await installFromMarket(proj, market, ["demo"]);
   if (process.platform !== "win32") for (const f of ["demo-tool", "node"]) (await import("node:fs")).chmodSync(join(proj, ".syok", "plugins", "demo", "bin", f), 0o755);
   const ai = fakeAI([call("run_command", { command: "cc-plugin-root demo" }), call("run_command", { command: "demo-tool" }), call("run_command", { command: "node -e \"console.log(6*7)\"" }), call("finish", { summary: "ok" })]);
-  await runAgent({ root: proj, task: "where", base: "http://fake", key: "k", mode: "auto", fetchImpl: ai.f, settings: { confine: false } as any });
+  // pluginEnv writes the cc-plugin-root shim into the home folder, which is read-only inside a Syok Code job: point HOME at a writable scratch folder.
+  const home = scratchBase(".syok-plugins-home-"); const before = process.env.HOME; process.env.HOME = home;
+  try {
+    await runAgent({ root: proj, task: "where", base: "http://fake", key: "k", mode: "auto", fetchImpl: ai.f, settings: { confine: false } as any });
+  } finally { if (before === undefined) delete process.env.HOME; else process.env.HOME = before; rmSync(home, { recursive: true, force: true }); }
   const tools = ai.seen[ai.seen.length - 1].messages.filter((x: any) => x.role === "tool").map((x: any) => x.content);
   // The printed line must be exactly the plugin's folder. Compared as a path: in Git Bash on Windows it is printed with forward slashes.
   expect(resolve(tools[0].split("\n")[0].trim())).toBe(resolve(join(proj, ".syok", "plugins", "demo"))); expect(tools[0]).toContain("[exit code 0]");

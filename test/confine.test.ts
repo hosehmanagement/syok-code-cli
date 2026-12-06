@@ -1,7 +1,7 @@
 // --confine: the plan and its words (every system), then the REAL thing on Linux (bubblewrap) and Mac (sandbox-exec).
 // With SYOK_REQUIRE_CONFINE=1 (set in CI) a missing or non-working tool is a failure, not a skip.
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { planConfine, confineArgv, macProfile, probeConfine, setConfine, getConfine, confineHint, describeConfine, type Confine } from "../src/confine.ts";
@@ -9,6 +9,7 @@ import { spawnCommand, killTree, cleanEnv } from "../src/shell.ts";
 import { makeCtx, runTool } from "../src/tools.ts";
 import { startJob, jobLog } from "../src/jobs.ts";
 import { DEFAULT } from "../src/profiles.ts";
+import { scratchBase } from "./scratch.ts";
 
 const all = () => true;
 test("the plan: the home folder is refused, key folders are hidden, caches stay writable", () => {
@@ -61,8 +62,8 @@ const supported = process.platform === "linux" || process.platform === "darwin";
 let base = "", proj = "", fakeHome = "", outside = "", plan: Confine | null = null, why = "";
 beforeAll(() => {
   if (!supported) { why = "not Linux or Mac"; return; }
-  // Under the real home folder, not the temp folder: the temp folder is writable (Mac) or replaced (Linux) inside the confinement.
-  base = realpathSync(mkdtempSync(join(homedir(), ".syok-confine-test-")));
+  // A writable base folder (the home folder is read-only inside a Syok Code job): test/scratch.ts picks one.
+  base = scratchBase(".syok-confine-test-");
   proj = join(base, "proj"); fakeHome = join(base, "home"); outside = join(base, "outside");
   for (const d of [proj, join(proj, ".git", "hooks"), join(proj, ".syok"), outside, join(fakeHome, ".ssh"), join(fakeHome, ".aws"), join(fakeHome, ".npm")]) mkdirSync(d, { recursive: true });
   writeFileSync(join(fakeHome, ".ssh", "id_rsa"), "TOP-SECRET-SSH-KEY"); writeFileSync(join(fakeHome, ".netrc"), "TOP-SECRET-NETRC"); writeFileSync(join(fakeHome, ".aws", "credentials"), "TOP-SECRET-AWS");
