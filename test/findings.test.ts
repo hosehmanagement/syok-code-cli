@@ -88,3 +88,14 @@ test("a text-only reply with no report due still ends the run as answered", asyn
   expect(r.stopped).toBe("answered");
   expect(r.summary).toBe("all done here");
 });
+
+test("a successful edit cancels a pending report: the next text-only reply ends the run as answered", async () => {
+  const { ctx } = fakeRunner();
+  const script: any[] = Array.from({ length: 16 }, (_, i) => call("run_command", { command: scratch(i + 1) }));
+  script.push(call("write_file", { path: "fix.txt", content: "fixed\n" })); // a real change after the refusal
+  script.push({ role: "assistant", content: "Done: fix.txt written." });
+  const ai = fakeAI(script);
+  const r = await runAgent({ root: ctx.root, task: "t", base, key: "k", mode: "auto", fetchImpl: ai.f, ctx, profile: { ...DEFAULT, nudgeTests: false } });
+  expect(r.stopped).toBe("answered"); expect(r.summary).toBe("Done: fix.txt written.");
+  expect(ai.seen.at(-1).messages.some((m: any) => m.role === "user" && m.content === REPORT_THANKS)).toBe(false);
+});
