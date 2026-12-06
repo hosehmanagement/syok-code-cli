@@ -45,20 +45,46 @@ test("waitForFirstOutput: job ends silently at 300 returns at 700", async () => 
   expect(c.at()).toBe(700);
 });
 
+/** A fake clock whose sleep overruns by a fixed amount (optionally only on the first call). */
+function slowClock(overrun: number, firstOnly = false) {
+  let t = 0;
+  const now = () => t;
+  const sleep = async (ms: number) => { t += ms + (firstOnly && t > 0 ? 0 : overrun); };
+  return { now, sleep, at: () => t };
+}
+
+test("waitForFirstOutput: first sleep overruns by 400, never any output, still running returns at 3000", async () => {
+  const c = slowClock(400, true);
+  await waitForFirstOutput(() => false, () => true, c);
+  expect(c.at()).toBe(3000);
+});
+
+test("waitForFirstOutput: every sleep overruns by 7, never any output, still running returns at most 3007", async () => {
+  const c = slowClock(7);
+  await waitForFirstOutput(() => false, () => true, c);
+  expect(c.at()).toBeLessThanOrEqual(3007);
+});
+
 const SLOW = "node -e \"setTimeout(()=>console.log('late line'),900); setInterval(()=>{},1000)\"";
 
 test("job_start shows a slow job's first output", async () => {
   const d = tmpProject({});
   const c = makeCtx(d, "auto", async () => true, {}, DEFAULT);
-  const r = await runTool(c, "job_start", { command: SLOW });
-  expect(r).toContain("late line");
-  stopJob(d, 1);
+  try {
+    const r = await runTool(c, "job_start", { command: SLOW });
+    expect(r).toContain("late line");
+  } finally {
+    stopJob(d, 1);
+  }
 });
 
 test("bg_start shows a slow job's first output", async () => {
   const d = tmpProject({});
   const c = makeCtx(d, "auto", async () => true, {}, DEFAULT);
-  const r = await runTool(c, "bg_start", { command: SLOW });
-  expect(r).toContain("late line");
-  c.bg.stopAll();
+  try {
+    const r = await runTool(c, "bg_start", { command: SLOW });
+    expect(r).toContain("late line");
+  } finally {
+    c.bg.stopAll();
+  }
 });

@@ -29,9 +29,9 @@ export async function waitForFirstOutput(
 ): Promise<void> {
   const sleep = deps.sleep || ((ms: number) => new Promise<void>((ok) => setTimeout(ok, ms)));
   const now = deps.now || (() => Date.now());
-  await sleep(700);
   const t0 = now();
-  while (now() - t0 < 2300 && !hasOutput() && isRunning()) await sleep(100);
+  await sleep(Math.min(700, 3000 - (now() - t0)));
+  while (now() - t0 < 3000 && !hasOutput() && isRunning()) await sleep(Math.min(100, 3000 - (now() - t0)));
 }
 
 /** Seconds a run_command may take: the AI's request, limited by the user's settings (default max 10 minutes, hard ceiling 24 hours). */
