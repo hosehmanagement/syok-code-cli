@@ -3,7 +3,7 @@ export interface SandboxCfg { base: string; key: string; f?: typeof fetch }
 const urlOf = (base: string, path: string) => base.trim().replace(/\/+$/, "").replace(/\/v1$/, "") + "/v1/code/sandbox/" + path;
 export async function sandboxCall(cfg: SandboxCfg, path: string, body?: any): Promise<{ ok: boolean; status: number; data: any }> {
   const f = cfg.f || fetch;
-  const r = await f(urlOf(cfg.base, path), { method: path === "status" ? "GET" : "POST", headers: { "content-type": "application/json", authorization: "Bearer " + cfg.key }, ...(path === "status" ? {} : { body: JSON.stringify(body || {}) }) });
+  const r = await f(urlOf(cfg.base, path), { method: path === "status" ? "GET" : "POST", headers: { "content-type": "application/json", authorization: "Bearer " + cfg.key.trim() }, ...(path === "status" ? {} : { body: JSON.stringify(body || {}) }) });
   let data: any = null; try { data = await r.json(); } catch {}
   return { ok: r.ok, status: r.status, data };
 }

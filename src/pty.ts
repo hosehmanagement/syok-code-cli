@@ -115,7 +115,7 @@ export function bareShell(cmd: string, depth = 0): string | null {
 export function typedProblem(text: string, s: Settings = {}, env: NodeJS.ProcessEnv = process.env): string {
   const plain = keys(text).replace(/[\x00-\x1f\x7f]+/g, "\n");
   if (SECRET_LIKE.test(plain)) return "that looks like a secret key or token. Never type keys into a terminal; ask the user to type it themselves.";
-  for (const k of SECRET_ENV) { const v = env[k]; if (v && v.length >= 8 && plain.includes(v)) return "that contains one of Syok Code's own keys."; }
+  for (const k of SECRET_ENV) { const v = env[k]?.trim(); if (v && v.length >= 8 && plain.includes(v)) return "that contains one of Syok Code's own keys."; }
   for (const line of plain.split("\n")) {
     const l = line.trim(); if (!l) continue;
     if (DENY.some((r) => r.test(l)) || (s.deny || []).some((p) => l.includes(p))) return "that is a command blocked by Syok Code's safety rules (typing it into a terminal does not get around them).";

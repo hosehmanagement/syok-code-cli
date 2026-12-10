@@ -312,3 +312,57 @@ test("#404: an answer-only run that hit the step limit is not reported as answer
   expect(r.did).not.toBe("answered"); expect(r).toMatchObject({ code: 1, did: "stopped at the step limit (120 steps) without finishing", limit: 120 });
   expect(h.bodies.at(-1)).toStartWith("**Not finished**: stopped at the step limit (120 steps) without finishing.");
 });
+
+// 10 Dec 2026 (syok-ai-router #555-#558): the issues were 9,500-14,100 characters long and their "Tests first" and "Rules"
+// sections started after character 6,000, where the task given to the AI was cut. The AI never saw the required test file
+// names. Fix rounds asked on the pull request ("Fix round for issue #557 ...") did not include the issue at all: the AI spent
+// hundreds of calls trying to fetch it (curl, the event file) and wrote "issue #557's text is not available to me".
+const longIssue = (n = 14000) => "@syok Please do this task.\n\n## Task\n" + "Background words. ".repeat(Math.ceil((n - 600) / 18)) + "\n\n### Tests first: NEW file `test/x.test.ts`\n1. one\n\n### Rules\n- Add only `src/x.ts` and `test/x.test.ts`. Change no other file.\n";
+test("cc-a1: a long issue reaches the AI whole, its Tests and Rules included; text beyond the cap is cut with a plain note", () => {
+  const ev = { action: "opened", issue: { number: 7, title: "R3", body: longIssue(), user: { login: "lau" }, author_association: "OWNER" } };
+  const task = buildTask((parseEvent("issues", ev) as any).run);
+  expect(task).toContain("NEW file `test/x.test.ts`"); expect(task).toContain("Add only `src/x.ts` and `test/x.test.ts`. Change no other file.");
+  const huge = buildTask((parseEvent("issues", { ...ev, issue: { ...ev.issue, body: longIssue(70000) } }) as any).run);
+  expect(huge.length).toBeLessThan(62000); expect(huge).toMatch(/cut here: \d+ more characters/);
+});
+
+test("cc-a2: a request on a pull request gets the text of the issue it is for (Closes #N in the pull request, or 'issue #N' in the request)", async () => {
+  const issueText = "## Task R3\n### Tests first: NEW file `test/x.test.ts`\n12. twelve\n";
+  const gh = (a: string[]) => a[0] === "issue" && a[1] === "view" && a[2] === "12" ? { code: 0, out: JSON.stringify({ title: "R3 task", body: issueText }) } : undefined;
+  const h = harness(comment("@syok Fix round for issue #12: add the missing tests.", { pr: true, number: 5, issueBody: "Did R3.\n\nCloses #12." }), "issue_comment", edit("pr.txt", "x\n"), { prBranch: "feature/x", gh });
+  await h.go();
+  expect(h.ghCalls.some((c) => c[0] === "issue" && c[1] === "view" && c[2] === "12")).toBe(true);
+  expect(h.tasks[0]).toContain("12. twelve"); expect(h.tasks[0]).toContain("issue #12");
+  const once = h.ghCalls.filter((c) => c[0] === "issue" && c[1] === "view"); expect(once.length).toBe(1); // the same issue is fetched once
+  // no linked issue: nothing is fetched
+  const plain = harness(comment("@syok also update the note", { pr: true, number: 5 }), "issue_comment", edit("pr.txt", "y\n"), { prBranch: "feature/x" });
+  await plain.go(); expect(plain.ghCalls.some((c) => c[0] === "issue" && c[1] === "view")).toBe(false);
+});
+
+test("cc-a3: the job gets the completion check from the issue; the report is built from git and the real test result, gaps say NOT DONE and the pull request is a draft", async () => {
+  let got: any;
+  const ev = { action: "opened", issue: { number: 7, title: "R3", body: longIssue(), user: { login: "lau" }, author_association: "OWNER" } };
+  const h = harness(ev, "issues", async (_t, o: any, work) => {
+    got = o.completion;
+    mkdirSync(join(work, "src"), { recursive: true }); writeFileSync(join(work, "src/x.ts"), "export const x = 1;\n"); writeFileSync(join(work, "a.js"), "module.exports = 9;\n");
+    mkdirSync(join(work, ".syok/sessions"), { recursive: true }); writeFileSync(join(work, ".syok/sessions/s.json"), "{}");
+    const changed = o.completion.changed();
+    const { evaluate } = await import("../src/completion.ts");
+    const res = evaluate(o.completion.req, { changed, exists: (p: string) => existsSync(join(work, p)), tests: { command: "npx vitest run test/x.test.ts", passed: false, tail: "No test files found" } });
+    return { summary: "Implemented with the twelve numbered tests; all verified.", stopped: "finished", touched: ["src/x.ts"], completion: res };
+  });
+  await h.go();
+  expect(got.req.newFiles).toEqual(["test/x.test.ts"]); expect(got.rounds).toBeGreaterThan(0);
+  expect(got.changed().sort()).toEqual(["a.js", "src/x.ts"]); // from git: untracked and changed files, never .syok/
+  const create = h.ghCalls.find((c) => c[1] === "create")!; expect(create).toContain("--draft");
+  const answer = h.bodies.at(-1)!;
+  expect(answer).toContain("NOT DONE"); expect(answer).toContain("test/x.test.ts"); expect(answer).toContain("a.js"); expect(answer).toContain("No test files found");
+  expect(answer.indexOf("NOT DONE")).toBeLessThan(answer.indexOf("Implemented with the twelve")); // the checked facts come first
+  expect(answer).toContain("The AI's own summary (not checked by Syok Code)");
+});
+
+test("cc-a4: an issue without required files or rules gets no completion check", async () => {
+  let got: any = "unset";
+  const h = harness(comment("@syok set the value to 2"), "issue_comment", async (t, o: any, work) => { got = o.completion; return edit("a.js", "module.exports = 2;\n")(t, o, work); });
+  await h.go(); expect(got).toBeUndefined(); expect(h.bodies.at(-1)).not.toContain("NOT DONE"); expect(h.bodies.at(-1)).not.toContain("not checked by Syok Code");
+});

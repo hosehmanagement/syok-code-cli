@@ -1,7 +1,7 @@
 // A stand-in for a hosted tool server that wants a browser sign-in, together with its sign-in service (OAuth 2.1).
 // Used by the tests (imported) and by the live checks (run as a program: PORT, LOG and NUMBER come from the environment).
 // The "sign-in page" approves at once and sends the browser straight back, which is what a person clicking Approve does.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync } from "node:fs";
 
 export interface Opt { port?: number; number?: string; issuerInMeta?: string; noS256?: boolean; noRegistration?: boolean; clientDocs?: boolean; issInAnswer?: string | false; promiseIss?: boolean; tamperState?: boolean; denyUser?: boolean; refuseToken?: boolean; expiresIn?: number; noRefresh?: boolean; noHeaderHint?: boolean; prmResource?: string; path?: string; needClient?: string; offline?: boolean; httpEndpoints?: boolean }
@@ -26,7 +26,7 @@ export function standIn(o: Opt = {}) {
     if (u.pathname === "/token" && req.method === "POST") {
       const f = new URLSearchParams(await req.text()); log.token.push(f);
       if (o.refuseToken) return Response.json({ error: "invalid_grant", error_description: "no pass for you" }, { status: 400 });
-      const issue = () => { const at = "at-" + ++n; live.add(at); const rt = o.noRefresh ? undefined : "rt-" + ++n; if (rt) refreshTokens.add(rt); return Response.json({ access_token: at, token_type: "Bearer", ...(o.expiresIn !== undefined ? { expires_in: o.expiresIn } : {}), ...(rt ? { refresh_token: rt } : {}), scope: "tools" }); };
+      const issue = () => { const at = "at-" + ++n + "-" + randomBytes(12).toString("hex"); live.add(at); const rt = o.noRefresh ? undefined : "rt-" + ++n; if (rt) refreshTokens.add(rt); return Response.json({ access_token: at, token_type: "Bearer", ...(o.expiresIn !== undefined ? { expires_in: o.expiresIn } : {}), ...(rt ? { refresh_token: rt } : {}), scope: "tools" }); };
       if (f.get("grant_type") === "authorization_code") {
         const c = codes.get(f.get("code") || ""); codes.delete(f.get("code") || "");
         const okVerifier = c && createHash("sha256").update(f.get("code_verifier") || "").digest("base64url") === c.challenge;

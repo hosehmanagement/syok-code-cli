@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { runAgent, makeCtx } from "../src/agent.ts";
 import { toolDefs, runTool, READONLY } from "../src/tools.ts";
 import { applyTodo, renderTodos, TODO_MAX_ITEMS, TODO_MAX_TEXT, type TodoItem } from "../src/todo.ts";
-import { summarizeHistory } from "../src/compactor.ts";
+import { summarizeHistory, summaryIndex, summaryText, SUMMARY_HEAD } from "../src/compactor.ts";
 import { saveSession, loadSession } from "../src/session.ts";
 import { DEFAULT } from "../src/profiles.ts";
 import { tmpProject, fakeAI, call } from "./helpers.ts";
@@ -108,6 +108,24 @@ test("compaction: the todo list survives word for word and comes right after the
   expect(JSON.stringify(plain.messages)).not.toContain("todo list");
 });
 
+test("compaction with the task kept in front: summaryIndex finds the summary and the todo list is right after it (the 0.14 live check)", async () => {
+  // PR #79 keeps the first user message (the task) word for word in front of the summary, so the summary message no longer
+  // STARTS with its heading. The live check of run 48577793157 looked for that start, found nothing, and failed although the
+  // list was in its place. The check and this test now use the same finder.
+  const msgs: any[] = [{ role: "system", content: "sys" }, { role: "user", content: "Session 1: read notes/release.txt and make the list" }];
+  for (let i = 0; i < 10; i++) msgs.push({ role: "assistant", content: "a" + i }, { role: "user", content: "q" + i });
+  const r = await summarizeHistory(msgs, async () => "SUMMARY TEXT", { todos: three });
+  const s = summaryIndex(r.messages), t = r.messages.findIndex((m) => String(m.content).startsWith("[Your todo list, kept from before the chat was shortened]"));
+  expect(s).toBe(1); expect(t).toBe(s + 2);
+  expect(summaryText(r.messages[s])).toBe(SUMMARY_HEAD + "\nSUMMARY TEXT"); // the summary part alone, without the task
+  // a chat saved before PR #79 (the summary message starts with the heading) is still read
+  const old = [{ role: "system", content: "sys" }, { role: "user", content: SUMMARY_HEAD + "\nOLD" }, { role: "assistant", content: "ok" }];
+  expect(summaryIndex(old)).toBe(1); expect(summaryText(old[1])).toBe(SUMMARY_HEAD + "\nOLD");
+  // no summary at all, and a task that only mentions the heading in its text, are not taken for one
+  expect(summaryIndex(msgs)).toBe(-1);
+  expect(summaryIndex([{ role: "system", content: "sys" }, { role: "user", content: "please explain " + SUMMARY_HEAD }])).toBe(-1);
+});
+
 test("automatic compaction in a run puts the list the AI made back after the summary", async () => {
   const d = tmpProject({});
   const history: any[] = [{ role: "system", content: "sys" }];
@@ -122,6 +140,42 @@ test("automatic compaction in a run puts the list the AI made back after the sum
   expect(s).toBe(1); expect(t).toBe(s + 2);
   expect(after[t].content).toContain("[>] 1. step 1"); expect(after[t].content).toContain("[ ] 10. step 10");
   expect(r.summary).toBe("done");
+});
+
+test("a continued chat: the summary keeps THIS run's request word for word, never an earlier session's first request", async () => {
+  // 0.14 live run 48601877752: session 3 of a --continue chat was summarized, and the chat's FIRST message (session 1:
+  // "do item 1 only ... leave items 2 to 5 pending") was kept word for word in front of the summary. The AI took it as its
+  // task, did not mark items done and finished with 4 left open. The request kept must be the one this run was given.
+  const d = tmpProject({});
+  const OLD = "Session 1: do item 1 only and leave items 2 to 5 pending " + "y".repeat(300);
+  const history: any[] = [{ role: "system", content: "sys" }, { role: "user", content: OLD }];
+  for (let i = 0; i < 8; i++) history.push({ role: "assistant", content: "a" + i + "y".repeat(700) }, { role: "user", content: "q" + i + "y".repeat(700) });
+  history.push({ role: "assistant", content: "ok" });
+  const NOW = "Session 3: do the remaining items of your todo list and mark each done";
+  const steps = [call("todo", { action: "set", items: three }), ...Array.from({ length: 6 }, (_, i) => call("read_file", { path: "f" + i + ".txt" })), call("finish", { summary: "done" })];
+  let k = 0; const isSum = (req: any) => String(req.messages?.[0]?.content || "").startsWith("Summarize this coding-assistant conversation");
+  const ai = fakeAI(Array.from({ length: 40 }, () => (req: any) => (isSum(req) ? { role: "assistant", content: "SHORT SUMMARY" } : steps[Math.min(k++, steps.length - 1)])));
+  await runAgent({ root: d, task: NOW, history, base: "http://x", key: "k", model: "m", mode: "auto", fetchImpl: ai.f, profile: { ...DEFAULT, compactAtChars: 4000 } });
+  const after = ai.seen.find((x: any) => x.messages.some((m: any) => String(m.content).includes("SHORT SUMMARY")))!.messages;
+  const all = after.map((m: any) => String(m.content)).join("\n@@\n");
+  expect(all).not.toContain(OLD);                 // the earlier session's request is summarized like the rest
+  expect(all.split(NOW).length).toBe(2);          // this run's request is there, once
+  const head = String(after[summaryIndex(after)].content);
+  expect(head.startsWith(SUMMARY_HEAD) || head.startsWith(NOW)).toBe(true);
+});
+
+test("summarizeHistory keeps the request it is given, once, even when it is still among the newest messages", async () => {
+  const msgs: any[] = [{ role: "system", content: "sys" }, { role: "user", content: "OLD request" }];
+  for (let i = 0; i < 10; i++) msgs.push({ role: "assistant", content: "a" + i }, { role: "user", content: "q" + i });
+  // given, and summarized away: kept in front of the summary
+  let r = await summarizeHistory(msgs, async () => "S", { task: "q2" });
+  expect(String(r.messages[1].content)).toBe("q2\n\n" + SUMMARY_HEAD + "\nS"); expect(JSON.stringify(r.messages)).not.toContain("OLD request");
+  // given, and still in the kept tail: not repeated in front
+  r = await summarizeHistory(msgs, async () => "S", { task: "q9" });
+  expect(String(r.messages[1].content)).toBe(SUMMARY_HEAD + "\nS"); expect(r.messages.filter((m) => m.content === "q9").length).toBe(1);
+  // not given (the /compact command of a chat): no request is pinned
+  r = await summarizeHistory(msgs, async () => "S");
+  expect(String(r.messages[1].content)).toBe(SUMMARY_HEAD + "\nS");
 });
 
 test("sessions keep the todo list; a broken saved list is dropped, not trusted", () => {
