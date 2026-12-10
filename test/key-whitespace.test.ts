@@ -11,6 +11,7 @@ import { askModel } from "../src/agent.ts";
 import { sandboxCall } from "../src/sandbox.ts";
 import { webSearch } from "../src/web.ts";
 import { typedProblem } from "../src/pty.ts";
+import { keyShape } from "../src/doctor.ts";
 
 const KEY = "syk_FAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKE01"; // not a real key
 const ROOT = join(import.meta.dir, "..");
@@ -33,6 +34,12 @@ for (const [name, raw] of [["a final line break", KEY + "\n"], ["a final CR LF",
     expect(ws.seen[0].headers.authorization).toBe("Bearer " + KEY);
   });
 }
+
+test("syok doctor still sees the key as saved, so it can tell the owner about the blank space (and never shows the key)", () => {
+  const r = keyShape(KEY + "\n");
+  expect(r.ok).toBe(false); expect(r.text).toContain("has a space or line break in it"); expect(r.text).not.toContain(KEY.slice(5));
+  expect(keyShape(KEY).ok).toBe(true);
+});
 
 test("typing the key into a terminal is refused even when the saved key ends in a line break", () => {
   expect(typedProblem("echo abcdefghijkl1234", {}, { SYOK_API_KEY: "abcdefghijkl1234\n" })).toContain("own keys");
