@@ -311,11 +311,11 @@ if (process.argv[2] === "action") {
       c.web = { base, key, exaKey: process.env.EXA_API_KEY || undefined, state: {} };
       if (o.readOnly) c.allowed = READONLY;
       if (aiBudget) c.aiBudget = aiBudget;
-      const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x), deadline: stopBy || undefined, jobCheck: !o.readOnly });
+      const res = await runAgent({ root: aroot, task, base, key, model: m, mode: "auto", settings: st, profile: pf, ctx: c, log: (x) => console.log(x), deadline: stopBy || undefined, jobCheck: !o.readOnly, completion: o.completion });
       c.bg.stopAll(); c.pty?.stopAll();
       const open = (res.todos || []).filter((x: any) => x.status !== "done").map((x: any) => x.id + ". " + x.text).join("; ");
       if (res.stats) console.log("Run log: " + JSON.stringify(res.stats));
-      return { summary: res.summary, stopped: res.stopped, steps: res.steps, touched: res.touched, usageLine: describeUsage(res.usage, st.prices), check: res.check, stats: res.stats, todos: open };
+      return { summary: res.summary, stopped: res.stopped, steps: res.steps, touched: res.touched, usageLine: describeUsage(res.usage, st.prices), check: res.check, stats: res.stats, todos: open, completion: res.completion };
     },
   });
   console.log(resultLine(r)); process.exit(r.code);

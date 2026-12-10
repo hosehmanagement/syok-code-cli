@@ -2,6 +2,7 @@ import type { Msg } from "./agent.ts";
 import { todoReminder, type TodoItem } from "./todo.ts";
 
 export type Ask = (prompt: string) => Promise<string>;
+export const SUMMARY_HEAD = "[Summary of the earlier conversation]";
 const flat = (m: Msg): string => {
   const c = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: any) => (p.type === "text" ? p.text : "[image]")).join(" ") : "";
   const calls = (m.tool_calls || []).map((t: any) => t.function?.name + "(" + String(t.function?.arguments || "").slice(0, 200) + ")").join("; ");
@@ -23,5 +24,10 @@ export async function summarizeHistory(messages: Msg[], ask: Ask, o: { keepTail?
   if (!s) return { messages, removed: 0 };
   // The todo list goes back in word for word, right after the summary: a summary may drop steps, the list must not.
   const plan: Msg[] = o.todos?.length ? [{ role: "user", content: todoReminder(o.todos) }, { role: "assistant", content: "Understood. I will continue from my todo list." }] : [];
-  return { messages: [messages[0], { role: "user", content: "[Summary of the earlier conversation]\n" + s }, { role: "assistant", content: "Understood. I will continue from this summary." }, ...plan, ...messages.slice(i)], removed: old.length };
+  // The task (the first user message) stays word for word: a 350-word summary drops the issue's required files and tests
+  // (the R1 fix round of 10 Dec 2026 lost them). The summary goes into the same message (never two user messages in a
+  // row), and an earlier summary in it is replaced, never piled up.
+  const first = messages[1];
+  const task = first?.role === "user" && typeof first.content === "string" && !first.content.startsWith(SUMMARY_HEAD) ? first.content.split("\n\n" + SUMMARY_HEAD + "\n")[0] : "";
+  return { messages: [messages[0], { role: "user", content: (task ? task + "\n\n" : "") + SUMMARY_HEAD + "\n" + s }, { role: "assistant", content: "Understood. I will continue from this summary." }, ...plan, ...messages.slice(i)], removed: old.length };
 }

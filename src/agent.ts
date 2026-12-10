@@ -8,6 +8,7 @@ import { agentSystem } from "./agents.ts";
 import { getConfine, confineHint } from "./confine.ts";
 import { toolDefs, makeCtx, runTool, undoAll, READONLY, runCheckCommand, commandTimeout, TEST_RE, type Ctx } from "./tools.ts";
 import { projectCheck, worthChecking } from "./checks.ts";
+import { evaluate, gapMessage, hasRequirements, type CompletionCheck, type CompletionResult, type TestRun } from "./completion.ts";
 import { allowCommand } from "./perm.ts";
 import { runHooks } from "./hooks.ts";
 import { startMcp } from "./mcp.ts";
@@ -40,8 +41,8 @@ export const SYSTEM_GENERAL = SYSTEM.replace(/You are specialised for programmin
 
 export interface Msg { role: string; content?: any; tool_calls?: any[]; tool_call_id?: string; name?: string }
 /** The weakness log of one run (decision 24): what the AI did and how the run ended, so the next fix can be chosen from data. */
-export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number; nearRepeats: number }
-export interface Result { stats?: RunStats; summary: string; steps: number; tokens: number; touched: string[]; stopped: string; messages: Msg[]; ranTests: boolean; routes: Route[]; commands: number; declined: number; usage: Usage; check?: { command: string; passed: boolean | null }; /** The main agent's todo list at the end (empty when it kept none). */ todos?: TodoItem[] }
+export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number; nearRepeats: number; /** Finishes sent back by the completion check (completion.ts). */ completionRounds?: number }
+export interface Result { stats?: RunStats; summary: string; steps: number; tokens: number; touched: string[]; stopped: string; messages: Msg[]; ranTests: boolean; routes: Route[]; commands: number; declined: number; usage: Usage; check?: { command: string; passed: boolean | null }; /** The main agent's todo list at the end (empty when it kept none). */ todos?: TodoItem[]; /** The completion check at the end (only when Opts.completion asked for one). */ completion?: CompletionResult }
 /** What one run used: tokens sent (input) and written (output), and how many steps each provider answered. */
 export interface Usage { input: number; output: number; total: number; steps: number; by: Record<string, { steps: number; input: number; output: number }> }
 export const emptyUsage = (): Usage => ({ input: 0, output: 0, total: 0, steps: 0, by: {} });
@@ -94,6 +95,9 @@ export interface Opts {
   mustRun?: boolean;
   /** A cloud job: before finishing, ask once that every part of the task is done (JOB_CHECK). */
   jobCheck?: boolean;
+  /** A cloud job whose issue names required files, an allowed list or test files (completion.ts): checked by code before
+   * every finish; a gap is sent back to the AI (up to `rounds` times) and the result goes into Result.completion. */
+  completion?: CompletionCheck;
   /** Pictures (data: addresses) sent with the first message of this turn. */
   images?: string[];
   /** Do not summarize the chat when it gets very long. */
@@ -493,6 +497,33 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     log(`[job check] asked the AI to check every part of the task (${changed.length} file(s) changed)`);
     return true;
   };
+  // The completion check (completion.ts): code, not the model, compares the issue's required files, allowed list and listed
+  // tests with git and a real test run. A gap is sent back (a fix round, up to o.completion.rounds); then the finish stands.
+  const cc = o.completion && ctx.depth === 0 && ctx.mode !== "plan" && hasRequirements(o.completion.req) ? o.completion : undefined;
+  let ccRounds = 0, ccResult: CompletionResult | undefined, ccAt = -1;
+  const runCompletion = async (): Promise<CompletionResult> => {
+    let tests: TestRun | null = null;
+    if (cc!.req.testFiles.length) {
+      if (!cc!.testCommand) tests = { command: "", passed: null, tail: "" };
+      else {
+        log(`> completion check: ${cc!.testCommand}`);
+        const r = await runCheckCommand(ctx, cc!.testCommand, commandTimeout(ctx.settings, 900)); ctx.ran.commands++;
+        tests = { command: cc!.testCommand, passed: r.code === null ? null : r.code === 0, tail: r.output.slice(-4000) };
+      }
+    }
+    let changed: string[] = []; try { changed = cc!.changed(); } catch (e: any) { log("(completion check: could not list the changed files: " + e.message + ")"); }
+    ccResult = evaluate(cc!.req, { changed, exists: (p) => existsSync(join(ctx.root, p)), tests }); ccAt = steps;
+    return ccResult;
+  };
+  const completionGate = async (): Promise<boolean> => {
+    if (!cc) return false;
+    const r = await runCompletion();
+    if (r.ok) { log("(completion check passed)"); return false; }
+    if (ccRounds >= cc.rounds) { log(`[completion check] still not done after ${ccRounds} round(s); the report will say NOT DONE`); return false; }
+    ccRounds++; messages.push({ role: "user", content: gapMessage(r) });
+    log(`[completion check] not done (${r.gaps.length} gap(s)); sent back to the AI (${ccRounds}/${cc.rounds})`);
+    return true;
+  };
   const ledger = new ReadLedger(ctx.root);
   const clock = o.now || Date.now;
   const st = { toolCalls: {} as Record<string, number>, duplicateCalls: 0, escalations: 0, compactions: 0, failedEdits: 0, testRuns: 0, providerSwitches: 0, nearRepeats: 0 };
@@ -547,6 +578,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       if (runGate()) continue;
       if (await checkGate()) continue;
       if (jobGate()) continue;
+      if (await completionGate()) continue;
       if (await stopGate()) continue;
       summary = String(msg.content || "(no summary)"); stopped = "answered"; break;
     }
@@ -561,7 +593,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
       if (args === null) { messages.push({ role: "tool", tool_call_id: tc.id, name, content: "Error: the tool arguments were not valid JSON. Send the call again with valid JSON." }); continue; }
       if (name === "finish") {
         messages.push({ role: "tool", tool_call_id: tc.id, name, content: "ok" });
-        if (runGate() || todoGate() || await checkGate() || jobGate() || await stopGate()) { for (let j = i + 1; j < calls.length; j++) messages.push({ role: "tool", tool_call_id: calls[j].id, name: calls[j].function?.name, content: "skipped" }); break; }
+        if (runGate() || todoGate() || await checkGate() || jobGate() || await completionGate() || await stopGate()) { for (let j = i + 1; j < calls.length; j++) messages.push({ role: "tool", tool_call_id: calls[j].id, name: calls[j].function?.name, content: "skipped" }); break; }
         summary = String(args.summary || ""); stopped = "finished"; finished = true;
         const left = ctx.depth === 0 && ctx.mode !== "plan" ? openTodos(ctx.todos) : [];
         if (left.length) { summary += `\n(Todo items left open: ${left.map((t) => t.id + ". " + t.text).join("; ")})`; log(`[todo] finished with ${left.length} item(s) left open`); }
@@ -642,8 +674,10 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     const findings = blockerReport || texts.filter((t) => t.length >= 200).at(-1) || texts.at(-1) || "";
     if (findings) summary += `\n\n${FINDINGS_HEADING}\n` + (findings.length > 4000 ? findings.slice(0, 4000) + "…" : findings);
   }
-  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches, nearRepeats: st.nearRepeats };
-  return { stats, summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [] };
+  // The report is made from the state at the end: checked again unless nothing ran since the last check.
+  if (cc && (!ccResult || ccAt !== steps)) { try { await runCompletion(); } catch (e: any) { log("(completion check failed: " + e.message + ")"); } }
+  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches, nearRepeats: st.nearRepeats, ...(cc ? { completionRounds: ccRounds } : {}) };
+  return { stats, summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [], ...(cc && ccResult ? { completion: ccResult } : {}) };
 }
 export { makeCtx, undoAll };
 
