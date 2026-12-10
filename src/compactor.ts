@@ -3,6 +3,19 @@ import { todoReminder, type TodoItem } from "./todo.ts";
 
 export type Ask = (prompt: string) => Promise<string>;
 export const SUMMARY_HEAD = "[Summary of the earlier conversation]";
+/** Between the task kept word for word and the summary in the same message. */
+const SUMMARY_SEP = "\n\n" + SUMMARY_HEAD + "\n";
+const summaryAt = (m: Msg | undefined): number => {
+  if (!m || m.role !== "user" || typeof m.content !== "string") return -1;
+  if (m.content.startsWith(SUMMARY_HEAD + "\n")) return 0; // no task in front (and chats saved before the task was kept)
+  const at = m.content.indexOf(SUMMARY_SEP); return at < 0 ? -1 : at + 2;
+};
+/** Where the summary is in a (saved) chat: the index of the user message that holds it, -1 when the chat was never
+ * summarized. The message may start with the task kept word for word, so the summary is found by its heading, not by
+ * the message's first words. The live todo check (test/live/gaps-live.sh) uses this too. */
+export function summaryIndex(messages: Msg[]): number { return messages.findIndex((m) => summaryAt(m) >= 0); }
+/** The summary part of that message alone (from its heading on), without the task in front of it. */
+export function summaryText(m: Msg): string { const at = summaryAt(m); return at < 0 ? "" : String(m.content).slice(at); }
 const flat = (m: Msg): string => {
   const c = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: any) => (p.type === "text" ? p.text : "[image]")).join(" ") : "";
   const calls = (m.tool_calls || []).map((t: any) => t.function?.name + "(" + String(t.function?.arguments || "").slice(0, 200) + ")").join("; ");
@@ -28,6 +41,6 @@ export async function summarizeHistory(messages: Msg[], ask: Ask, o: { keepTail?
   // (the R1 fix round of 10 Dec 2026 lost them). The summary goes into the same message (never two user messages in a
   // row), and an earlier summary in it is replaced, never piled up.
   const first = messages[1];
-  const task = first?.role === "user" && typeof first.content === "string" && !first.content.startsWith(SUMMARY_HEAD) ? first.content.split("\n\n" + SUMMARY_HEAD + "\n")[0] : "";
+  const task = first?.role === "user" && typeof first.content === "string" && !first.content.startsWith(SUMMARY_HEAD) ? first.content.split(SUMMARY_SEP)[0] : "";
   return { messages: [messages[0], { role: "user", content: (task ? task + "\n\n" : "") + SUMMARY_HEAD + "\n" + s }, { role: "assistant", content: "Understood. I will continue from this summary." }, ...plan, ...messages.slice(i)], removed: old.length };
 }

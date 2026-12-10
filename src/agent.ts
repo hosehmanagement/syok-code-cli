@@ -342,7 +342,7 @@ async function chat(base: string, key: string, body: any, f: typeof fetch, signa
     try {
       const shaped = shapeBody(base, body);
       const payload = onToken ? { ...shaped, stream: true, stream_options: { include_usage: true } } : shaped;
-      const r = await f(chatUrl(base), { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + key }, body: JSON.stringify(payload), signal });
+      const r = await f(chatUrl(base), { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + key.trim() }, body: JSON.stringify(payload), signal });
       if (r.ok) {
         if (onToken && r.body && (r.headers.get("content-type") || "").includes("text/event-stream")) { const sse = await readSSE(r.body, (s) => { emitted = true; onToken(s); }); sse.__route = routeOf(base, r.headers, sse.__model); return sse; }
         const data = await r.json() as any;

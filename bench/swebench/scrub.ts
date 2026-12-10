@@ -20,7 +20,8 @@ function files(dir: string): string[] {
 }
 /** Replace every value in every file (byte for byte, so binary files are safe too). Returns how many files changed. */
 export function scrub(dir: string, values: string[]): { changed: number; left: string[] } {
-  const vals = values.filter((v) => v && v.length >= 4).map((v) => Buffer.from(v, "utf8"));
+  // A secret saved with a line break around it appears in files without that blank space: the trimmed value is removed too.
+  const vals = [...new Set(values.flatMap((v) => [v, (v || "").trim()]))].filter((v) => v && v.length >= 4).sort((a, b) => b.length - a.length).map((v) => Buffer.from(v, "utf8"));
   if (!existsSync(dir) || !statSync(dir).isDirectory() || !vals.length) return { changed: 0, left: [] };
   const mask = Buffer.from(MASK, "utf8");
   let changed = 0;

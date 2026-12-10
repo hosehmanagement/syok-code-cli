@@ -41,7 +41,7 @@ if (has("--check")) {
   console.log(bad ? `${bad} task(s) are broken` : `all ${ids.length} tasks are valid`); process.exit(bad ? 1 : 0);
 }
 
-const base = process.env.SYOK_BASE_URL || "", key = process.env.SYOK_API_KEY || "";
+const base = process.env.SYOK_BASE_URL || "", key = (process.env.SYOK_API_KEY || "").trim();
 if (!base || !key) { console.error("Set SYOK_BASE_URL and SYOK_API_KEY (or use --check)."); process.exit(2); }
 const model = arg("--model", "syok-auto"), mode = arg("--mode", "auto") as any;
 const table = existsSync(resolve(import.meta.dir, "..", "profiles.json")) ? JSON.parse(readFileSync(resolve(import.meta.dir, "..", "profiles.json"), "utf8")) : {};

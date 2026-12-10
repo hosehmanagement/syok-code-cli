@@ -8,6 +8,11 @@ ok() { echo "PASS $1"; }; bad() { echo "FAIL $1"; fails=$((fails+1)); }
 # so thousands separators between digits are removed before looking. Anything else (a different number, no number) still fails.
 has_number() { sed -E 's/([0-9])[,.  ]([0-9]{3})/\1\2/g' "$2" | grep -q "$1"; }
 run() { bun "$SYOK" "$@"; }
+. "$(dirname "$0")/secret-check.sh"   # secret_printed / secret_trim: a secret saved with a line break around it is checked right
+# leak_check <what> <min length> <secret> <file>...: PASS when the secret is in none of the files; FAIL when it is, or when it
+# cannot be checked (too short without its blank space, so the check could never fail).
+leak_check() { local what="$1"; shift; secret_printed "$@"; case $? in
+  0) bad "$what was printed";; 1) ok "$what is not printed";; *) bad "$what could not be checked";; esac; }
 # One AI run into a file. If (and only if) the PROVIDER failed - Syok's per-key limit (error 429) or every provider failing
 # ("The AI service failed") - the same run is made again after the limit's minute has passed, at most twice. The answer itself
 # is never looked at here: a wrong or refused answer is never retried, it goes to the checks below and fails them.
@@ -25,7 +30,7 @@ ai "$W/doctor.txt" doctor --model "$MODEL"; code=$?; cat "$W/doctor.txt"
 [ $code -eq 0 ] && ok "doctor: exit code 0" || bad "doctor: exit code $code"
 grep -q "^OK    Reach Syok" "$W/doctor.txt" && ok "doctor: Syok reached and key accepted" || bad "doctor: Syok not reached"
 grep -q "^OK    AI answer" "$W/doctor.txt" && ok "doctor: a real AI answered" || bad "doctor: no AI answer"
-if grep -q "$SYOK_API_KEY" "$W/doctor.txt"; then bad "doctor: the key was printed"; else ok "doctor: the key is not printed"; fi
+leak_check "doctor: the key" 20 "$SYOK_API_KEY" "$W/doctor.txt"
 
 echo "=== 2. find_symbol with a real AI, in a project where plain reading would be slow"
 P="$W/sym"; mkdir -p "$P/src/a" "$P/src/b" "$P/lib"
@@ -56,7 +61,7 @@ ai "$W/mcp.txt" --cwd "$P" --mode auto --no-checks --model "$MODEL" -p "I am wri
 grep -q "tool server warehouse: 1 tools, hosted at 127.0.0.1:8791" "$W/mcp.txt" && ok "hosted tools: connected with the key from the environment" || bad "hosted tools: did not connect"
 [ -s "$W/standin.log" ] && grep -qi "blue widget" "$W/standin.log" && ok "hosted tools: the server really received the call" || bad "hosted tools: the server received no call"
 has_number 4217 "$W/mcp.txt" && ok "hosted tools: the answer has the number only the server knows (4217)" || bad "hosted tools: 4217 not in the answer"
-if grep -q "$STANDIN_KEY" "$W/mcp.txt"; then bad "hosted tools: the tool key was printed"; else ok "hosted tools: the tool key is not printed"; fi
+leak_check "hosted tools: the tool key" 8 "$STANDIN_KEY" "$W/mcp.txt"
 
 echo "=== 5. --confine with a real AI (Linux and Mac)"
 case "$(uname -s)" in Linux|Darwin)
@@ -169,7 +174,7 @@ HOME="$AH" ai "$W/oauth-use.txt" --cwd "$P" --mode auto --no-checks --model "$MO
 grep -q "tool server vault: 1 tools" "$W/oauth-use.txt" && ok "sign-in: the server now connects" || bad "sign-in: the server does not connect after signing in"
 grep -q "call with a pass" "$W/oauth-standin.log" && ok "sign-in: the server received a call carrying the pass" || bad "sign-in: no call with the pass reached the server"
 has_number 5309 "$W/oauth-use.txt" && ok "sign-in: the answer has the number only the server knows (5309)" || bad "sign-in: 5309 not in the answer"
-if [ -n "$PASS_TOKEN" ] && grep -q "$PASS_TOKEN" "$W/oauth-login.txt" "$W/oauth-use.txt" "$W/oauth-before.txt"; then bad "sign-in: the pass was printed"; else ok "sign-in: the pass is never printed"; fi
+leak_check "sign-in: the pass" 8 "$PASS_TOKEN" "$W/oauth-login.txt" "$W/oauth-use.txt" "$W/oauth-before.txt"
 kill $OP 2>/dev/null
 
 FIX="$(dirname "$0")/make-fixture.py"
@@ -226,15 +231,17 @@ ai "$W/todo3.txt" "${TODO_RUN[@]}" --continue "${TODO3[@]}"; tail -10 "$W/todo3.
 cat "$W/todo2.txt" "$W/todo3.txt" | grep -q "(the earlier conversation was summarized to save room)" && ok "todo: the chat was shortened (summarized) in session 2 or 3" || bad "todo: the chat was never summarized"
 reads "$P"
 SESS="$(ls -t "$P/.syok/sessions/"*.json 2>/dev/null | head -1)"
-bun -e '
+# The summary is found with Syok Code's own finder: since PR #79 the task is kept word for word in front of it, in the same message.
+SYOK_SRC="$REPO/src" bun -e '
+const { summaryIndex, summaryText } = await import(process.env.SYOK_SRC + "/compactor.ts");
 const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")), code = process.argv[2], m = s.messages || [];
 const t = m.findIndex((x) => typeof x.content === "string" && x.content.startsWith("[Your todo list, kept from before the chat was shortened]"));
-const sum = m.findIndex((x) => typeof x.content === "string" && x.content.startsWith("[Summary of the earlier conversation]"));
+const sum = summaryIndex(m);
 const lines = t < 0 ? [] : m[t].content.split("\n").filter((l) => /^\[.\] \d+\. /.test(l));
 console.log("REINJECTED=" + (t > 0 && sum > 0 && t === sum + 2 ? "yes" : "no"));
 console.log("ORDER=" + lines.map((l) => l.replace(/^\[.\] (\d+)\. .*/, "$1")).join(""));
 console.log("CODE_IN_LIST=" + (lines.length === 5 && lines[4].includes(code) ? "yes" : "no"));
-console.log("CODE_IN_SUMMARY=" + (sum > 0 && m[sum].content.includes(code) ? "yes" : "no"));
+console.log("CODE_IN_SUMMARY=" + (sum > 0 && summaryText(m[sum]).includes(code) ? "yes" : "no"));
 console.log("SAVED_IDS=" + (s.todos || []).map((x) => x.id).join(""));
 console.log("SAVED_DONE_1_4=" + ((s.todos || []).slice(0, 4).length === 4 && (s.todos || []).slice(0, 4).every((x) => x.status === "done") ? "yes" : "no"));
 ' "$SESS" "$CODE" > "$W/todo-check.txt" 2>&1; cat "$W/todo-check.txt"
@@ -300,7 +307,7 @@ rm -rf "$P"
 echo "=== 15. view_image with a real AI: a picture of a random number (needs a model that can see images)"
 # syok-coder may send a step to a provider that cannot see pictures (codestral, deepseek), so this step pins ONE model that
 # can, chosen from the models this Syok key lists (/v1/models). VISION_MODEL overrides the choice.
-MODELS="$(curl -s -m 30 -H "authorization: Bearer $SYOK_API_KEY" "$(echo "$SYOK_BASE_URL" | sed -E 's#/+$##; s#/v1$##')/v1/models" | bun -e 'let t="";for await (const c of process.stdin) t+=c; try { console.log((JSON.parse(t).data||[]).map((m)=>m.id).join(" ")); } catch { console.log(""); }')"
+MODELS="$(curl -s -m 30 -H "authorization: Bearer $(secret_trim "$SYOK_API_KEY")" "$(echo "$SYOK_BASE_URL" | sed -E 's#/+$##; s#/v1$##')/v1/models" | bun -e 'let t="";for await (const c of process.stdin) t+=c; try { console.log((JSON.parse(t).data||[]).map((m)=>m.id).join(" ")); } catch { console.log(""); }')"
 echo "models this key lists: ${MODELS:-(none)}"
 VM="${VISION_MODEL:-}"
 if [ -z "$VM" ]; then for pat in '^claude-(sonnet|opus)' '^claude' '^gpt-4o' '^gpt-4\.1' '^gpt-5' '^gemini' '^pixtral' '^grok-.*vision' '^grok-4' 'llama-4' 'qwen.*vl'; do
@@ -310,7 +317,7 @@ if [ -z "$VM" ]; then for pat in '^claude-(sonnet|opus)' '^claude' '^gpt-4o' '^g
 # does not count: then the picture could go to a model that cannot see.
 if [ -z "$VM" ]; then CHAT="$(echo "$SYOK_BASE_URL" | sed -E 's#/+$##; s#/v1$##')/v1/chat/completions"
   for cand in claude-sonnet-5 gpt-4o gemini-2.5-flash; do
-    st="$(curl -s -m 60 -o "$W/probe.json" -D "$W/probe.h" -w '%{http_code}' -H "authorization: Bearer $SYOK_API_KEY" -H 'content-type: application/json' -d "{\"model\":\"$cand\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word OK.\"}],\"max_tokens\":5}" "$CHAT")"
+    st="$(curl -s -m 60 -o "$W/probe.json" -D "$W/probe.h" -w '%{http_code}' -H "authorization: Bearer $(secret_trim "$SYOK_API_KEY")" -H 'content-type: application/json' -d "{\"model\":\"$cand\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word OK.\"}],\"max_tokens\":5}" "$CHAT")"
     pm="$(grep -i '^x-syok-model:' "$W/probe.h" | tail -1 | cut -d' ' -f2- | tr -d '\r')"; pp="$(grep -i '^x-syok-provider:' "$W/probe.h" | tail -1 | cut -d' ' -f2- | tr -d '\r')"
     echo "probe --model $cand: HTTP $st, answered by ${pp:-?} / ${pm:-?}$( [ "$st" = 200 ] || echo "; said: $(head -c 200 "$W/probe.json" | tr '\n' ' ')")"
     if [ "$st" = 200 ] && [ "$(echo "$pm" | tr 'A-Z' 'a-z')" = "$cand" ]; then VM="$cand"; echo "the router takes the specific model name $cand"; break; fi

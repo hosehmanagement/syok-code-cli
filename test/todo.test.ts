@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { runAgent, makeCtx } from "../src/agent.ts";
 import { toolDefs, runTool, READONLY } from "../src/tools.ts";
 import { applyTodo, renderTodos, TODO_MAX_ITEMS, TODO_MAX_TEXT, type TodoItem } from "../src/todo.ts";
-import { summarizeHistory } from "../src/compactor.ts";
+import { summarizeHistory, summaryIndex, summaryText, SUMMARY_HEAD } from "../src/compactor.ts";
 import { saveSession, loadSession } from "../src/session.ts";
 import { DEFAULT } from "../src/profiles.ts";
 import { tmpProject, fakeAI, call } from "./helpers.ts";
@@ -106,6 +106,24 @@ test("compaction: the todo list survives word for word and comes right after the
   const plain = await summarizeHistory(msgs, async () => "SUMMARY TEXT");
   expect(plain.messages.length).toBe(r.messages.length - 2);
   expect(JSON.stringify(plain.messages)).not.toContain("todo list");
+});
+
+test("compaction with the task kept in front: summaryIndex finds the summary and the todo list is right after it (the 0.14 live check)", async () => {
+  // PR #79 keeps the first user message (the task) word for word in front of the summary, so the summary message no longer
+  // STARTS with its heading. The live check of run 48577793157 looked for that start, found nothing, and failed although the
+  // list was in its place. The check and this test now use the same finder.
+  const msgs: any[] = [{ role: "system", content: "sys" }, { role: "user", content: "Session 1: read notes/release.txt and make the list" }];
+  for (let i = 0; i < 10; i++) msgs.push({ role: "assistant", content: "a" + i }, { role: "user", content: "q" + i });
+  const r = await summarizeHistory(msgs, async () => "SUMMARY TEXT", { todos: three });
+  const s = summaryIndex(r.messages), t = r.messages.findIndex((m) => String(m.content).startsWith("[Your todo list, kept from before the chat was shortened]"));
+  expect(s).toBe(1); expect(t).toBe(s + 2);
+  expect(summaryText(r.messages[s])).toBe(SUMMARY_HEAD + "\nSUMMARY TEXT"); // the summary part alone, without the task
+  // a chat saved before PR #79 (the summary message starts with the heading) is still read
+  const old = [{ role: "system", content: "sys" }, { role: "user", content: SUMMARY_HEAD + "\nOLD" }, { role: "assistant", content: "ok" }];
+  expect(summaryIndex(old)).toBe(1); expect(summaryText(old[1])).toBe(SUMMARY_HEAD + "\nOLD");
+  // no summary at all, and a task that only mentions the heading in its text, are not taken for one
+  expect(summaryIndex(msgs)).toBe(-1);
+  expect(summaryIndex([{ role: "system", content: "sys" }, { role: "user", content: "please explain " + SUMMARY_HEAD }])).toBe(-1);
 });
 
 test("automatic compaction in a run puts the list the AI made back after the summary", async () => {

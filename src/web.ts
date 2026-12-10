@@ -170,7 +170,7 @@ function providers(d: WebDeps): Provider[] {
   // 1. Your own Syok address: uses the search keys saved in your Syok account. Skipped for the rest of the session if this Syok version does not offer it to developer keys.
   // Not tried at all when the address is Anthropic's own API (it has no search service), so the key is not sent there for nothing.
   if (base && d.key && !d.state?.routerOff && !/^https?:\/\/api\.anthropic\.com(:\d+)?$/i.test(base)) list.push({ name: "Syok", run: async (q, _n, signal) => {
-    const r = await f(base + "/v1/search/run", { method: "POST", signal, headers: { "content-type": "application/json", authorization: "Bearer " + d.key }, body: JSON.stringify({ query: q }) });
+    const r = await f(base + "/v1/search/run", { method: "POST", signal, headers: { "content-type": "application/json", authorization: "Bearer " + d.key!.trim() }, body: JSON.stringify({ query: q }) });
     if ([401, 403, 404, 405].includes(r.status)) { if (d.state) d.state.routerOff = true; try { await r.body?.cancel(); } catch {} return null; }
     if (!r.ok) return "HTTP " + r.status;
     const j: any = await r.json().catch(() => null);
@@ -198,7 +198,7 @@ export interface SearchArgs { query: string; max_results?: number }
 export async function webSearch(a: SearchArgs, d: WebDeps = {}): Promise<string> {
   const q = String(a.query || "").replace(/\s+/g, " ").trim().slice(0, 300);
   if (q.length < 2) return "Error: give a search query.";
-  if (SECRET_LIKE.test(q) || (d.key && d.key.length >= 8 && q.includes(d.key))) return "Error: the query contains something that looks like a secret key, so it was not sent.";
+  if (SECRET_LIKE.test(q) || (d.key && d.key.trim().length >= 8 && q.includes(d.key.trim()))) return "Error: the query contains something that looks like a secret key, so it was not sent.";
   const n = Math.min(10, Math.max(1, Math.floor(a.max_results || 6)));
   const failed: string[] = [];
   for (const p of providers(d)) {

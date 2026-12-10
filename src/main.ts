@@ -172,7 +172,7 @@ if (["plugin", "plugins", "sessions", "commands"].includes(process.argv[2] ?? ""
       if (a[0] === "browse") console.log(L.describeBrowse(L.rank(index, facts, inst, a.slice(1).join(" ")), a.slice(1).join(" "), note));
       else {
         const need = a.slice(1).join(" ").trim(); if (!need) { console.error('Say what you need, in your own words:  syok plugin find "write tests for my code"'); process.exit(2); }
-        const S = await import("./setup.ts"); const c = S.readConfig(); const b = process.env.SYOK_BASE_URL || String(c.base || ""), k = process.env.SYOK_API_KEY || String(c.key || "");
+        const S = await import("./setup.ts"); const c = S.readConfig(); const b = process.env.SYOK_BASE_URL || String(c.base || ""), k = (process.env.SYOK_API_KEY || String(c.key || "")).trim();
         const { askModel } = await import("./agent.ts");
         const r = await L.findPlugins(index, need, facts, b && k ? { ask: (p) => askModel(b, k, arg("--model", S.cleanDefaults(c.defaults).model || "syok-coder"), p) } : {});
         console.log(L.describeFind(index, need, r, inst) + (note ? "\n" + note : ""));
@@ -232,7 +232,7 @@ if (["jobs", "logs", "stop"].includes(process.argv[2] ?? "")) {
   process.exit(0);
 }
 const cfg = readJson(join(homedir(), ".syok", "config.json"));
-const base = process.env.SYOK_BASE_URL || cfg.base || "", key = process.env.SYOK_API_KEY || cfg.key || "";
+const base = process.env.SYOK_BASE_URL || cfg.base || "", key = String(process.env.SYOK_API_KEY || cfg.key || "").trim(); // a key saved with its line break still works
 const { cleanDefaults, applyDefaults } = await import("./setup.ts");
 const mine = cleanDefaults(cfg.defaults); // your personal choices from "syok setup"
 if (process.argv[2] === "login") {
@@ -271,7 +271,7 @@ if (process.argv[2] === "setup") {
   });
   io.close();
   for (const n of r.notes) console.log("\nNote: " + n);
-  const b2 = process.env.SYOK_BASE_URL || String(r.config.base || ""), k2 = process.env.SYOK_API_KEY || String(r.config.key || "");
+  const b2 = process.env.SYOK_BASE_URL || String(r.config.base || ""), k2 = process.env.SYOK_API_KEY || String(r.config.key || ""); // as saved: the doctor names blank space around it
   if (!b2 || !k2) { console.log("\nNot checked yet: the address or the key is still missing. Run syok setup again when you have them."); process.exit(1); }
   console.log("\nChecking that it works...\n");
   const { doctor, describeDoctor } = await import("./doctor.ts");
@@ -371,7 +371,7 @@ if (process.argv[2] === "agents") {
 if (process.argv[2] === "doctor") {
   // A health check. It runs with a missing address or key too, because finding that is its job.
   const { doctor, describeDoctor } = await import("./doctor.ts");
-  const r = await doctor({ base, key, root: resolve(arg("--cwd", process.cwd())), model: arg("--model", mine.model || "syok-coder"), self: process.argv[1] || "" });
+  const r = await doctor({ base, key: String(process.env.SYOK_API_KEY || cfg.key || ""), root: resolve(arg("--cwd", process.cwd())), model: arg("--model", mine.model || "syok-coder"), self: process.argv[1] || "" });
   console.log(JSON_OUT ? JSON.stringify(r) : describeDoctor(r)); process.exit(r.ok ? 0 : 1);
 }
 if (!base || !key) { console.error("Syok Code has no address or key yet. Run: syok login   (signs in through your browser), or syok setup   (a few questions, asked once). To see what is missing: syok doctor"); process.exit(2); }
