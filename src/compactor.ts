@@ -27,7 +27,7 @@ export function cutPoint(messages: Msg[], keepTail: number): number {
   return -1;
 }
 /** Replace the old middle of a long chat by one short summary written by the AI. The system message and the newest messages stay as they are. */
-export async function summarizeHistory(messages: Msg[], ask: Ask, o: { keepTail?: number; focus?: string; todos?: TodoItem[] } = {}): Promise<{ messages: Msg[]; removed: number }> {
+export async function summarizeHistory(messages: Msg[], ask: Ask, o: { keepTail?: number; focus?: string; todos?: TodoItem[]; /** The request this run was given, kept word for word. */ task?: string } = {}): Promise<{ messages: Msg[]; removed: number }> {
   const i = cutPoint(messages, o.keepTail ?? 6);
   if (i < 2) return { messages, removed: 0 };
   const old = messages.slice(1, i);
@@ -37,10 +37,13 @@ export async function summarizeHistory(messages: Msg[], ask: Ask, o: { keepTail?
   if (!s) return { messages, removed: 0 };
   // The todo list goes back in word for word, right after the summary: a summary may drop steps, the list must not.
   const plan: Msg[] = o.todos?.length ? [{ role: "user", content: todoReminder(o.todos) }, { role: "assistant", content: "Understood. I will continue from my todo list." }] : [];
-  // The task (the first user message) stays word for word: a 350-word summary drops the issue's required files and tests
-  // (the R1 fix round of 10 Dec 2026 lost them). The summary goes into the same message (never two user messages in a
-  // row), and an earlier summary in it is replaced, never piled up.
-  const first = messages[1];
-  const task = first?.role === "user" && typeof first.content === "string" && !first.content.startsWith(SUMMARY_HEAD) ? first.content.split(SUMMARY_SEP)[0] : "";
+  // The request this run was given (o.task) stays word for word: a 350-word summary drops the issue's required files and
+  // tests (the R1 fix round of 10 Dec 2026 lost them). It is the RUN's request, not the chat's first message: in a chat
+  // continued over several sessions the first message is an old request ("session 1: do item 1 only"), and pinned in
+  // front of the summary it was taken as the task (0.14 live run 48601877752). Not repeated when it is still among the
+  // newest messages. The summary goes into the same message (never two user messages in a row), and an earlier summary
+  // is replaced, never piled up. Without o.task (the /compact command of a chat) no request is pinned.
+  const tail = messages.slice(i), textOf = (m: Msg) => typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: any) => (p.type === "text" ? p.text : "")).join("") : "";
+  const task = o.task && !tail.some((m) => m.role === "user" && textOf(m) === o.task) ? o.task : "";
   return { messages: [messages[0], { role: "user", content: (task ? task + "\n\n" : "") + SUMMARY_HEAD + "\n" + s }, { role: "assistant", content: "Understood. I will continue from this summary." }, ...plan, ...messages.slice(i)], removed: old.length };
 }

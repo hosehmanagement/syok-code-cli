@@ -142,6 +142,42 @@ test("automatic compaction in a run puts the list the AI made back after the sum
   expect(r.summary).toBe("done");
 });
 
+test("a continued chat: the summary keeps THIS run's request word for word, never an earlier session's first request", async () => {
+  // 0.14 live run 48601877752: session 3 of a --continue chat was summarized, and the chat's FIRST message (session 1:
+  // "do item 1 only ... leave items 2 to 5 pending") was kept word for word in front of the summary. The AI took it as its
+  // task, did not mark items done and finished with 4 left open. The request kept must be the one this run was given.
+  const d = tmpProject({});
+  const OLD = "Session 1: do item 1 only and leave items 2 to 5 pending " + "y".repeat(300);
+  const history: any[] = [{ role: "system", content: "sys" }, { role: "user", content: OLD }];
+  for (let i = 0; i < 8; i++) history.push({ role: "assistant", content: "a" + i + "y".repeat(700) }, { role: "user", content: "q" + i + "y".repeat(700) });
+  history.push({ role: "assistant", content: "ok" });
+  const NOW = "Session 3: do the remaining items of your todo list and mark each done";
+  const steps = [call("todo", { action: "set", items: three }), ...Array.from({ length: 6 }, (_, i) => call("read_file", { path: "f" + i + ".txt" })), call("finish", { summary: "done" })];
+  let k = 0; const isSum = (req: any) => String(req.messages?.[0]?.content || "").startsWith("Summarize this coding-assistant conversation");
+  const ai = fakeAI(Array.from({ length: 40 }, () => (req: any) => (isSum(req) ? { role: "assistant", content: "SHORT SUMMARY" } : steps[Math.min(k++, steps.length - 1)])));
+  await runAgent({ root: d, task: NOW, history, base: "http://x", key: "k", model: "m", mode: "auto", fetchImpl: ai.f, profile: { ...DEFAULT, compactAtChars: 4000 } });
+  const after = ai.seen.find((x: any) => x.messages.some((m: any) => String(m.content).includes("SHORT SUMMARY")))!.messages;
+  const all = after.map((m: any) => String(m.content)).join("\n@@\n");
+  expect(all).not.toContain(OLD);                 // the earlier session's request is summarized like the rest
+  expect(all.split(NOW).length).toBe(2);          // this run's request is there, once
+  const head = String(after[summaryIndex(after)].content);
+  expect(head.startsWith(SUMMARY_HEAD) || head.startsWith(NOW)).toBe(true);
+});
+
+test("summarizeHistory keeps the request it is given, once, even when it is still among the newest messages", async () => {
+  const msgs: any[] = [{ role: "system", content: "sys" }, { role: "user", content: "OLD request" }];
+  for (let i = 0; i < 10; i++) msgs.push({ role: "assistant", content: "a" + i }, { role: "user", content: "q" + i });
+  // given, and summarized away: kept in front of the summary
+  let r = await summarizeHistory(msgs, async () => "S", { task: "q2" });
+  expect(String(r.messages[1].content)).toBe("q2\n\n" + SUMMARY_HEAD + "\nS"); expect(JSON.stringify(r.messages)).not.toContain("OLD request");
+  // given, and still in the kept tail: not repeated in front
+  r = await summarizeHistory(msgs, async () => "S", { task: "q9" });
+  expect(String(r.messages[1].content)).toBe(SUMMARY_HEAD + "\nS"); expect(r.messages.filter((m) => m.content === "q9").length).toBe(1);
+  // not given (the /compact command of a chat): no request is pinned
+  r = await summarizeHistory(msgs, async () => "S");
+  expect(String(r.messages[1].content)).toBe(SUMMARY_HEAD + "\nS");
+});
+
 test("sessions keep the todo list; a broken saved list is dropped, not trusted", () => {
   const d = tmpProject({});
   saveSession(d, { id: "20260101000000-aaaa", model: "m", mode: "ask", messages: [{ role: "user", content: "Task:\nx" }], todos: three });

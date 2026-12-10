@@ -419,6 +419,8 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     if (u.context) hookCtx += u.context + "\n";
   }
   messages.push({ role: "user", content: withImages(planned + (hookCtx ? "Context from the project's hooks:\n" + hookCtx.trim() + "\n\n" : "") + (o.history ? o.task : `Task:\n${o.task}\n\nThe project is in the current folder.`), o.images || []) });
+  // This run's request as the AI got it, kept word for word when the chat is summarized (compactor.ts).
+  const runTask = ((c: any): string => typeof c === "string" ? c : Array.isArray(c) ? c.map((p: any) => (p.type === "text" ? p.text : "")).join("") : "")(messages[messages.length - 1].content);
   const f = o.fetchImpl || fetch;
   let summaryFailed = false; let steps = 0, tokens = 0, summary = "", stopped = "", nudged = false, repeats = 0, lastSig = "", stopTries = 0, runTries = 0, todoTries = 0; const routes: Route[] = [];
   const usage = emptyUsage(); let checkTries = 0, lastProvider = ""; let check: Result["check"];
@@ -541,7 +543,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
     if (compact(messages, profile)) { st.compactions++; log("(older tool output shortened to save room)"); }
     if (!o.noSummary && !summaryFailed && ctx.depth === 0 && messages.length > 12 && size(messages) > profile.compactAtChars * 2) {
       try {
-        const r = await summarizeHistory(messages, (p) => askModel(o.base, o.key, model, p, f, o.signal), { todos: ctx.todos });
+        const r = await summarizeHistory(messages, (p) => askModel(o.base, o.key, model, p, f, o.signal), { todos: ctx.todos, task: runTask });
         if (r.removed) { st.compactions++; messages.splice(0, messages.length, ...r.messages); log("(the earlier conversation was summarized to save room)"); } else summaryFailed = true;
       } catch (e: any) { summaryFailed = true; log("(could not summarize the chat: " + e.message + ")"); }
     }

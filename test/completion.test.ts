@@ -118,7 +118,7 @@ test("cc-8: summarizing a long run keeps the task word for word (the R1 fix roun
   const task = "Task:\n" + "Section text. ".repeat(600) + "\n### Tests first: NEW file `test/keep-me.test.ts`\n";
   const msgs: any[] = [{ role: "system", content: "sys" }, { role: "user", content: task }];
   for (let i = 0; i < 20; i++) msgs.push({ role: "assistant", content: "step " + i }, { role: "user", content: "result " + i });
-  const r = await summarizeHistory(msgs, async () => "short summary");
+  const r = await summarizeHistory(msgs, async () => "short summary", { task }); // the run's request, as agent.ts passes it
   expect(r.removed).toBeGreaterThan(0);
   expect(r.messages[0].content).toBe("sys"); expect(String(r.messages[1].content).startsWith(task)).toBe(true); expect(r.messages[2].role).toBe("assistant"); // never two user messages in a row
   expect(r.messages.some((m) => String(m.content).includes("short summary"))).toBe(true);
@@ -127,8 +127,8 @@ test("cc-8: summarizing a long run keeps the task word for word (the R1 fix roun
 test("cc-9: a second summary keeps the task once and replaces the first summary (no pile-up)", async () => {
   const task = "Task: build R1 with NEW file `test/r1.test.ts`";
   const mk = (head: any[]) => { const m: any[] = [...head]; for (let i = 0; i < 20; i++) m.push({ role: "assistant", content: "s" + i }, { role: "user", content: "r" + i }); return m; };
-  const one = await summarizeHistory(mk([{ role: "system", content: "sys" }, { role: "user", content: task }]), async () => "FIRST");
-  const two = await summarizeHistory(mk(one.messages.slice(0, 3)), async () => "SECOND");
+  const one = await summarizeHistory(mk([{ role: "system", content: "sys" }, { role: "user", content: task }]), async () => "FIRST", { task });
+  const two = await summarizeHistory(mk(one.messages.slice(0, 3)), async () => "SECOND", { task });
   const head = String(two.messages[1].content);
   expect(head.startsWith(task)).toBe(true); expect(head).toContain("SECOND"); expect(head).not.toContain("FIRST");
   expect(head.split("test/r1.test.ts").length).toBe(2);

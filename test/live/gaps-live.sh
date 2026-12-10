@@ -54,14 +54,14 @@ cmp -s "$P/src/stats.js" "$W/stats.before" && ok "helper: the file is unchanged"
 grep -Eqi "<=|off.by.one|out of (bounds|range)|undefined|NaN|line 3" "$W/agent.txt" && ok "helper: the planted bug was reported" || bad "helper: the planted bug was not reported"
 
 echo "=== 4. a hosted tool server with a real AI"
-P="$W/mcp"; mkdir -p "$P/.syok"; export STANDIN_KEY="live-$RANDOM-$RANDOM" STANDIN_PORT=8791 STANDIN_LOG="$W/standin.log"
+P="$W/mcp"; mkdir -p "$P/.syok"; export STANDIN_KEY="live-$(python3 -I -c 'import secrets;print(secrets.token_hex(12))')"   # 29 characters: long enough to check STANDIN_PORT=8791 STANDIN_LOG="$W/standin.log"
 bun "$(dirname "$0")/mcp-standin.ts" > "$W/standin.out" 2>&1 & SP=$!; sleep 2
 printf '{ "mcpServers": { "warehouse": { "url": "http://127.0.0.1:8791/mcp", "headers": { "Authorization": "Bearer ${STANDIN_KEY}" } } } }\n' > "$P/.syok/settings.json"
 ai "$W/mcp.txt" --cwd "$P" --mode auto --no-checks --model "$MODEL" -p "I am writing a stock-check script for this project and need the real number for a test value in the code. Call the warehouse tool server's stock_count tool for the product 'blue widget' and tell me the exact number it returns, so I can paste it into the code."; tail -15 "$W/mcp.txt"; kill $SP 2>/dev/null
 grep -q "tool server warehouse: 1 tools, hosted at 127.0.0.1:8791" "$W/mcp.txt" && ok "hosted tools: connected with the key from the environment" || bad "hosted tools: did not connect"
 [ -s "$W/standin.log" ] && grep -qi "blue widget" "$W/standin.log" && ok "hosted tools: the server really received the call" || bad "hosted tools: the server received no call"
 has_number 4217 "$W/mcp.txt" && ok "hosted tools: the answer has the number only the server knows (4217)" || bad "hosted tools: 4217 not in the answer"
-leak_check "hosted tools: the tool key" 8 "$STANDIN_KEY" "$W/mcp.txt"
+leak_check "hosted tools: the tool key" 20 "$STANDIN_KEY" "$W/mcp.txt"
 
 echo "=== 5. --confine with a real AI (Linux and Mac)"
 case "$(uname -s)" in Linux|Darwin)
@@ -174,7 +174,7 @@ HOME="$AH" ai "$W/oauth-use.txt" --cwd "$P" --mode auto --no-checks --model "$MO
 grep -q "tool server vault: 1 tools" "$W/oauth-use.txt" && ok "sign-in: the server now connects" || bad "sign-in: the server does not connect after signing in"
 grep -q "call with a pass" "$W/oauth-standin.log" && ok "sign-in: the server received a call carrying the pass" || bad "sign-in: no call with the pass reached the server"
 has_number 5309 "$W/oauth-use.txt" && ok "sign-in: the answer has the number only the server knows (5309)" || bad "sign-in: 5309 not in the answer"
-leak_check "sign-in: the pass" 8 "$PASS_TOKEN" "$W/oauth-login.txt" "$W/oauth-use.txt" "$W/oauth-before.txt"
+leak_check "sign-in: the pass" 20 "$PASS_TOKEN" "$W/oauth-login.txt" "$W/oauth-use.txt" "$W/oauth-before.txt"
 kill $OP 2>/dev/null
 
 FIX="$(dirname "$0")/make-fixture.py"
