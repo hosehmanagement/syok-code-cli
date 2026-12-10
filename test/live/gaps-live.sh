@@ -54,7 +54,7 @@ cmp -s "$P/src/stats.js" "$W/stats.before" && ok "helper: the file is unchanged"
 grep -Eqi "<=|off.by.one|out of (bounds|range)|undefined|NaN|line 3" "$W/agent.txt" && ok "helper: the planted bug was reported" || bad "helper: the planted bug was not reported"
 
 echo "=== 4. a hosted tool server with a real AI"
-P="$W/mcp"; mkdir -p "$P/.syok"; export STANDIN_KEY="live-$(python3 -I -c 'import secrets;print(secrets.token_hex(12))')"   # 29 characters: long enough to check STANDIN_PORT=8791 STANDIN_LOG="$W/standin.log"
+P="$W/mcp"; mkdir -p "$P/.syok"; export STANDIN_KEY="live-$(python3 -I -c 'import secrets;print(secrets.token_hex(12))')" STANDIN_PORT=8791 STANDIN_LOG="$W/standin.log"   # the key: 29 random characters, long enough to check
 bun "$(dirname "$0")/mcp-standin.ts" > "$W/standin.out" 2>&1 & SP=$!; sleep 2
 printf '{ "mcpServers": { "warehouse": { "url": "http://127.0.0.1:8791/mcp", "headers": { "Authorization": "Bearer ${STANDIN_KEY}" } } } }\n' > "$P/.syok/settings.json"
 ai "$W/mcp.txt" --cwd "$P" --mode auto --no-checks --model "$MODEL" -p "I am writing a stock-check script for this project and need the real number for a test value in the code. Call the warehouse tool server's stock_count tool for the product 'blue widget' and tell me the exact number it returns, so I can paste it into the code."; tail -15 "$W/mcp.txt"; kill $SP 2>/dev/null

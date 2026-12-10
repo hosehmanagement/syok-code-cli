@@ -75,3 +75,18 @@ test.skipIf(process.platform === "win32")("live secret check: blank space around
     expect(check(20, KEY.slice(0, 22) + "\n" + KEY.slice(22), doc).status).toBe(2);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+// The live script's own setup lines: in 37e7d4b a comment put after the new tool key swallowed STANDIN_PORT and
+// STANDIN_LOG on the same line, so the stand-in wrote its log elsewhere and "the server received no call" failed
+// although the call was made (live run 48606846283). Each export line is run here and its variables are checked.
+test.skipIf(process.platform === "win32")("gaps-live.sh: the hosted-tools setup line sets the key, the port and the log", () => {
+  const script = readFileSync(join(ROOT, "test/live/gaps-live.sh"), "utf8").split("\n");
+  const line = script.find((l) => l.includes("export STANDIN_KEY=") && l.includes('P="$W/mcp"'));
+  expect(line).toBeDefined();
+  const d = mkdtempSync(join(tmpdir(), "key-ws-setup-"));
+  try {
+    const r = spawnSync("bash", ["-c", `W="$1"; ${line}\nprintf '%s|%s|%s' "\${#STANDIN_KEY}" "\${STANDIN_PORT-unset}" "\${STANDIN_LOG-unset}"`, "x", d], { encoding: "utf8", env: { PATH: process.env.PATH! } });
+    const [len, port, log] = r.stdout.split("|");
+    expect(+len).toBeGreaterThanOrEqual(20); expect(port).toBe("8791"); expect(log).toBe(join(d, "standin.log"));
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
