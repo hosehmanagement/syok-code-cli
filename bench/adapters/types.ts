@@ -33,8 +33,9 @@ export interface Usage {
   /** Input tokens read from the prompt cache, when the tool says so (Claude Code's modelUsage cacheReadInputTokens).
    *  They are INCLUDED in inputTokens; this number only shows how many of them were cache reads. */
   cacheReadTokens?: number | null;
-  /** Tokens per answering "<provider> / <model>", when the tool says so (Syok Code's usage.by). */
-  byModel?: Record<string, { steps: number; input: number; output: number }>;
+  /** Tokens per answering "<provider> / <model>", when the tool says so (Syok Code's usage.by). cacheRead/cacheWrite are
+   *  already included in input. */
+  byModel?: Record<string, { steps: number; input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
 }
 export interface Adapter {
   name: "syok" | "claude" | "codex" | "cursor" | "fake";

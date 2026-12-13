@@ -42,23 +42,30 @@ export const SYSTEM_GENERAL = SYSTEM.replace(/You are specialised for programmin
 
 export interface Msg { role: string; content?: any; tool_calls?: any[]; tool_call_id?: string; name?: string }
 /** The weakness log of one run (decision 24): what the AI did and how the run ended, so the next fix can be chosen from data. */
-export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number; nearRepeats: number; /** Finishes sent back by the completion check (completion.ts). */ completionRounds?: number }
+export interface RunStats { steps: number; aiCalls: number; tokens: number; endReason: string; toolCalls: Record<string, number>; refusedRepeats: number; duplicateCalls: number; escalations: number; compactions: number; failedEdits: number; testRuns: number; providerSwitches: number; nearRepeats: number; /** Input tokens read from the prompt cache (only when above 0; already inside `tokens`). */ cacheRead?: number; /** Input tokens written into the prompt cache (only when above 0). */ cacheWrite?: number; /** Finishes sent back by the completion check (completion.ts). */ completionRounds?: number }
 export interface Result { stats?: RunStats; summary: string; steps: number; tokens: number; touched: string[]; stopped: string; messages: Msg[]; ranTests: boolean; routes: Route[]; commands: number; declined: number; usage: Usage; check?: { command: string; passed: boolean | null }; /** The main agent's todo list at the end (empty when it kept none). */ todos?: TodoItem[]; /** The completion check at the end (only when Opts.completion asked for one). */ completion?: CompletionResult }
-/** What one run used: tokens sent (input) and written (output), and how many steps each provider answered. */
-export interface Usage { input: number; output: number; total: number; steps: number; by: Record<string, { steps: number; input: number; output: number }> }
+/** What one run used: tokens sent (input) and written (output), how many input tokens came from or went into the prompt
+ *  cache (only present when above 0; both are already included in `input`), and how many steps each provider answered. */
+export interface Usage { input: number; output: number; total: number; steps: number; cacheRead?: number; cacheWrite?: number; by: Record<string, { steps: number; input: number; output: number; cacheRead?: number; cacheWrite?: number }> }
 export const emptyUsage = (): Usage => ({ input: 0, output: 0, total: 0, steps: 0, by: {} });
 /** How a run ended when it used its budget of AI calls (action.maxAiCalls). */
 export const BUDGET_END = "budget";
 export const budgetSummary = (limit: number) => `Stopped: this job used its budget of ${limit} AI calls (action.maxAiCalls in .syok/settings.json) without finishing. The work so far is kept.`;
 export function addUsage(u: Usage, usage: any, route?: Route): void {
   const input = Number(usage?.prompt_tokens) || 0, output = Number(usage?.completion_tokens) || 0, total = Number(usage?.total_tokens) || input + output;
+  // Anthropic reports prompt caching as its own fields; OpenAI-style providers as prompt_tokens_details.cached_tokens. Both are already inside prompt_tokens.
+  const cacheRead = Number(usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens) || 0, cacheWrite = Number(usage?.cache_creation_input_tokens) || 0;
   u.input += input; u.output += output; u.total += total; u.steps++;
+  if (cacheRead > 0) u.cacheRead = (u.cacheRead || 0) + cacheRead;
+  if (cacheWrite > 0) u.cacheWrite = (u.cacheWrite || 0) + cacheWrite;
   const name = route && (route.provider || route.model) ? [route.provider, route.model].filter(Boolean).join(" / ") : "";
-  if (name) { const b = (u.by[name] ||= { steps: 0, input: 0, output: 0 }); b.steps++; b.input += input; b.output += output; }
+  if (name) { const b = (u.by[name] ||= { steps: 0, input: 0, output: 0 }); b.steps++; b.input += input; b.output += output; if (cacheRead > 0) b.cacheRead = (b.cacheRead || 0) + cacheRead; if (cacheWrite > 0) b.cacheWrite = (b.cacheWrite || 0) + cacheWrite; }
 }
 export function mergeUsage(into: Usage, from: Usage): void {
   into.input += from.input; into.output += from.output; into.total += from.total; into.steps += from.steps;
-  for (const [k, v] of Object.entries(from.by)) { const b = (into.by[k] ||= { steps: 0, input: 0, output: 0 }); b.steps += v.steps; b.input += v.input; b.output += v.output; }
+  if (from.cacheRead) into.cacheRead = (into.cacheRead || 0) + from.cacheRead;
+  if (from.cacheWrite) into.cacheWrite = (into.cacheWrite || 0) + from.cacheWrite;
+  for (const [k, v] of Object.entries(from.by)) { const b = (into.by[k] ||= { steps: 0, input: 0, output: 0 }); b.steps += v.steps; b.input += v.input; b.output += v.output; if (v.cacheRead) b.cacheRead = (b.cacheRead || 0) + v.cacheRead; if (v.cacheWrite) b.cacheWrite = (b.cacheWrite || 0) + v.cacheWrite; }
 }
 const fmt = (n: number) => (n >= 1_000_000 ? (n / 1_000_000).toFixed(2) + "M" : n >= 10_000 ? Math.round(n / 1000) + "k" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n));
 /** Estimated cost in US dollars, only when the user gave prices in settings (Syok cannot know each provider's price). */
@@ -75,7 +82,7 @@ export function estimateCost(u: Usage, prices?: Record<string, { in?: number; ou
 /** One or more lines for people: tokens in and out, who answered, switches between providers, estimated cost. */
 export function describeUsage(u: Usage, prices?: Record<string, { in?: number; out?: number }>): string {
   if (!u.steps) return "Nothing used yet.";
-  const split = u.input || u.output ? `${fmt(u.input)} tokens in, ${fmt(u.output)} out` : `${fmt(u.total)} tokens`;
+  const split = u.input || u.output ? `${fmt(u.input)} tokens in, ${fmt(u.output)} out${u.cacheRead ? `, ${fmt(u.cacheRead)} read from cache` : ""}` : `${fmt(u.total)} tokens`;
   const names = Object.entries(u.by).sort((a, b) => b[1].steps - a[1].steps);
   const who = names.length ? "; answered by " + names.map(([k, v]) => `${k} (${v.steps} step${v.steps === 1 ? "" : "s"})`).join(", ") : "";
   const cost = estimateCost(u, prices);
@@ -718,7 +725,7 @@ async function loop(o: Opts, ctx: Ctx, model: string, profile: Profile, log: (s:
   }
   // The report is made from the state at the end: checked again unless nothing ran since the last check.
   if (cc && (!ccResult || ccAt !== steps)) { try { await runCompletion(); } catch (e: any) { log("(completion check failed: " + e.message + ")"); } }
-  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches, nearRepeats: st.nearRepeats, ...(cc ? { completionRounds: ccRounds } : {}) };
+  const stats: RunStats = { steps, aiCalls: usage.steps, tokens, endReason: stopped, toolCalls: st.toolCalls, refusedRepeats: ledger.refused, duplicateCalls: st.duplicateCalls, escalations: st.escalations, compactions: st.compactions, failedEdits: st.failedEdits, testRuns: st.testRuns, providerSwitches: st.providerSwitches, nearRepeats: st.nearRepeats, ...(usage.cacheRead ? { cacheRead: usage.cacheRead } : {}), ...(usage.cacheWrite ? { cacheWrite: usage.cacheWrite } : {}), ...(cc ? { completionRounds: ccRounds } : {}) };
   return { stats, summary, steps, tokens, touched: [...ctx.touched], stopped, messages, ranTests: ctx.ran.tests, routes, commands: ctx.ran.commands, declined: ctx.ran.declined, usage, check, todos: ctx.depth === 0 ? ctx.todos || [] : [], ...(cc && ccResult ? { completion: ccResult } : {}) };
 }
 export { makeCtx, undoAll };

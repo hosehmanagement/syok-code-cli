@@ -70,6 +70,7 @@ export const syok: Adapter = {
     if (!j) return u;
     const us = j.usage || {};
     u.inputTokens = num(us.input); u.outputTokens = num(us.output); u.totalTokens = num(us.total) ?? num(j.tokens);
+    u.cacheReadTokens = num(us.cacheRead);
     u.steps = num(j.steps);
     u.modelsSeen = Object.keys(us.by || {});
     if (us.by && typeof us.by === "object") u.byModel = us.by;

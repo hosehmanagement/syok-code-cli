@@ -111,7 +111,7 @@ export function laneTable(rows: RunRow[]): string {
     }
   }
   L.push("", "Official resolved is the result to report. Claude Code's cost is its own client-side estimate (docs: agent-sdk/cost-tracking), not the bill; " +
-    "Syok Code's cost is its tokens times bench/prices.json. Claude Code uses Anthropic's prompt caching; Syok Code direct goes through Anthropic's OpenAI-compatible endpoint, which has no prompt caching, so its input tokens are all billed at the full input price.", "");
+    "Syok Code's cost is its tokens times bench/prices.json. Syok Code's prompt-cache reads and writes are priced at the cache_read and cache_write_5m prices in bench/prices.json; Claude Code uses Anthropic's prompt caching too.", "");
   return L.join("\n") + "\n";
 }
 function runDirs(root: string): string[] {
