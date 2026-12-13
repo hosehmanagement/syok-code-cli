@@ -1,5 +1,5 @@
 {
-  "_readme": "US dollars per MILLION tokens, used only when a tool does not report its own cost (Codex, Syok, Cursor). Keys are matched against the pinned model name (longest match wins). Copy the CURRENT prices from each provider's pricing page, and only add a model whose price you checked there: a wrong number would make the results table lie. Only `in` and `out` are used in the cost; the cache_* fields are written down for reference (Syok Code's usage has no cache counts, and Claude Code reports its own cost).",
+  "_readme": "US dollars per MILLION tokens, used only when a tool does not report its own cost (Codex, Syok, Cursor). Keys are matched against the pinned model name (longest match wins). Copy the CURRENT prices from each provider's pricing page, and only add a model whose price you checked there: a wrong number would make the results table lie. Only `in` and `out` are used in the cost; the `cache_read` and `cache_write_5m` fields are used when a tool reports cache counts (cache reads and writes are then priced at those instead of the full input price).",
   "_example": { "some-model-name": { "in": 1.0, "out": 5.0 } },
   "prices": {
     "claude-sonnet-5": {

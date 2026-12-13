@@ -43,7 +43,7 @@ export function otherModels(seen: string[], pin: ModelPin): string[] {
 }
 
 // ---------- cost ----------
-export type Prices = Record<string, { in?: number; out?: number }>;
+export type Prices = Record<string, { in?: number; out?: number; cache_read?: number; cache_write_5m?: number }>;
 export function loadPrices(file: string): Prices {
   if (!existsSync(file)) return {};
   const j = JSON.parse(readFileSync(file, "utf8"));

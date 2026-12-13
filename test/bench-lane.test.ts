@@ -230,7 +230,7 @@ test("per-lane table: one row per run, an 'all runs' row, official result first,
   expect(md).toContain("| claude | **all 2 runs** | not graded | 3/4 | 40 | 4000 / 400 | 3200 |");
   expect(md).toContain("| syok-direct | 1 | 0/2 | 2/2 | unknown | 2000 / 200 | - | anthropic / claude-sonnet-5 | not confirmed in 1 instance(s) (no model named) | - | 120 | $0.4000 (computed from bench/prices.json; the tool did not name the model for some instances) |");
   expect(md.indexOf("| claude | 1 |")).toBeLessThan(md.indexOf("| claude | 2 |"));
-  expect(md).toContain("no prompt caching");
+  expect(md).toContain("prompt-cache reads and writes are priced at the cache_read and cache_write_5m prices");
   expect(costLabel("syok-direct", ["prices"])).toBe("computed from bench/prices.json");
   expect(costLabel("claude", ["tool", "unknown"])).toBe("unknown for some instances");
   expect(costLabel("gold", ["none"])).toBe("no AI");
