@@ -77,10 +77,10 @@ export function instanceCost(u: { costUsd: number | null; byModel?: Record<strin
   for (const [name, b] of by) {
     const k = keys.find((x) => name.toLowerCase().includes(x.toLowerCase()));
     if (!k) return { usd: null, source: "unknown" }; // one unpriced model makes the whole run unknown
-      const p = prices[k], cr = b.cacheRead || 0, cw = b.cacheWrite || 0;
-      // Cached tokens are already inside b.input: they are taken out and priced at the cache prices instead.
-      if ((cr || cw) && (p.cache_read === undefined || p.cache_write_5m === undefined)) return { usd: null, source: "unknown" }; // no cache price: never guessed
-      usd += ((b.input - cr - cw) * (p.in ?? 0) + cr * (p.cache_read ?? 0) + cw * (p.cache_write_5m ?? 0) + b.output * (p.out ?? 0)) / 1e6;
+    const p = prices[k], cr = b.cacheRead || 0, cw = b.cacheWrite || 0;
+    // Cached tokens are already inside b.input: they are taken out and priced at the cache prices instead.
+    if ((cr || cw) && (p.cache_read === undefined || p.cache_write_5m === undefined)) return { usd: null, source: "unknown" }; // no cache price: never guessed
+    usd += ((b.input - cr - cw) * (p.in ?? 0) + cr * (p.cache_read ?? 0) + cw * (p.cache_write_5m ?? 0) + b.output * (p.out ?? 0)) / 1e6;
   }
   return { usd, source: "prices" };
 }
