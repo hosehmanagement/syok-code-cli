@@ -31,7 +31,7 @@ async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Pr
   const old: Record<string, string | undefined> = {}; for (const k of Object.keys(vars)) { old[k] = process.env[k]; if (vars[k] === undefined) delete process.env[k]; else process.env[k] = vars[k]; }
   try { return await fn(); } finally { for (const k of Object.keys(old)) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } }
 }
-const CLEAN = { SYOK_NO_TEMPERATURE: undefined, SYOK_MAX_TOKENS: undefined };
+const CLEAN = { SYOK_NO_TEMPERATURE: undefined, SYOK_MAX_TOKENS: undefined, SYOK_ANTHROPIC_COMPAT: "1" };
 
 test("direct-anthropic helpers: host detection, temperature switch, SYOK_MAX_TOKENS parsing", () => {
   for (const b of ["https://api.anthropic.com", "https://api.anthropic.com/", "https://API.Anthropic.com/v1", " https://api.anthropic.com/v1/ "]) expect(isAnthropicHost(b)).toBe(true);
@@ -132,8 +132,8 @@ test("SYOK_MAX_TOKENS: sent as max_tokens when it is a positive whole number, ne
   const d = tmpProject({});
   const s = standIn([{ message: { role: "assistant", content: "ok" } }]);
   try {
-    await withEnv({ SYOK_NO_TEMPERATURE: undefined, SYOK_MAX_TOKENS: "8192" }, () => runAgent({ root: d, task: "t", base: "https://api.anthropic.com", key: "k", model: "claude-sonnet-5", fetchImpl: s.anthropicFetch, noSummary: true }));
-    await withEnv({ SYOK_NO_TEMPERATURE: undefined, SYOK_MAX_TOKENS: "lots" }, () => runAgent({ root: d, task: "t", base: "https://api.anthropic.com", key: "k", model: "claude-sonnet-5", fetchImpl: s.anthropicFetch, noSummary: true }));
+    await withEnv({ SYOK_NO_TEMPERATURE: undefined, SYOK_MAX_TOKENS: "8192", SYOK_ANTHROPIC_COMPAT: "1" }, () => runAgent({ root: d, task: "t", base: "https://api.anthropic.com", key: "k", model: "claude-sonnet-5", fetchImpl: s.anthropicFetch, noSummary: true }));
+    await withEnv({ SYOK_NO_TEMPERATURE: undefined, SYOK_MAX_TOKENS: "lots", SYOK_ANTHROPIC_COMPAT: "1" }, () => runAgent({ root: d, task: "t", base: "https://api.anthropic.com", key: "k", model: "claude-sonnet-5", fetchImpl: s.anthropicFetch, noSummary: true }));
     await withEnv(CLEAN, () => runAgent({ root: d, task: "t", base: s.local, key: "k", model: "syok-coder", fetchImpl: fetch, noSummary: true }));
     const sent = chats(s.seen);
     expect(sent[0].max_tokens).toBe(8192); expect("temperature" in sent[0]).toBe(false);

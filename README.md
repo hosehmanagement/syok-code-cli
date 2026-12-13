@@ -159,9 +159,9 @@ You can point Syok Code at Anthropic's own API instead of your Syok address, for
 
 Good to know:
 - **Temperature:** Anthropic refuses (HTTP 400) any temperature below 1 on newer Claude models, so when the address is `api.anthropic.com` Syok Code does not send a temperature at all, and Anthropic uses its own default. For any other address it is still sent as before. To leave it out for another address too, set `SYOK_NO_TEMPERATURE=1`.
-- **Answer length:** set `SYOK_MAX_TOKENS` to a positive whole number (for example `SYOK_MAX_TOKENS=8192`) to send it as `max_tokens`. When it is not set, nothing is sent.
+- **Answer length:** set `SYOK_MAX_TOKENS` to a positive whole number (for example `SYOK_MAX_TOKENS=8192`) to send it as `max_tokens`. For `api.anthropic.com` the default is 32000 (the Messages API requires it); for other addresses nothing is sent unless set.
 - **Usage:** Anthropic does not send Syok's `X-Syok-*` headers, so the provider is shown as `anthropic` and the model is the one named in Anthropic's answer (for example `anthropic / claude-sonnet-5` in `/usage` and in `--json`).
-- **Cost:** Syok Code talks to Anthropic through its OpenAI-compatible endpoint (`/v1/chat/completions`). Prompt caching is not used through this compatibility layer, so every step pays the full input price and the cost per task is higher than Claude Code, which uses Anthropic's native API with caching.
+- **Cost:** Syok Code talks to Anthropic through its own Messages API (`POST /v1/messages`) with `cache_control` prompt-caching markers, so repeated conversation prefixes are read from the cache instead of being paid for in full every step. Set `SYOK_ANTHROPIC_COMPAT=1` to go back to the OpenAI-compatible address (`/v1/chat/completions`), which has no prompt caching.
 - **Web search:** Anthropic has no search service for Syok Code, so `web_search` goes straight to your Exa key (if set) or DuckDuckGo. Web tools stay off when you set `"web": false` or `--no-web`.
 - **`syok doctor`** will note that the key does not start with `syk_`; that is expected here.
 - **Your key:** keep it in the environment variable (or `.syok/config.json`, readable by you alone). Never paste it into a task, a file in your project, a chat or a log; Syok Code never prints it.
