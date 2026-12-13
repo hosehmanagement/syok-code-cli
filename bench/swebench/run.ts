@@ -47,7 +47,7 @@ export interface InstanceReport {
   otherModels?: string[];
   /** Which "<provider> / <model>" answered, with its share of steps and tokens (only what the tool itself reported). */
   modelsSeen?: string[];
-  byModel?: Record<string, { steps: number; input: number; output: number }>;
+  byModel?: Record<string, { steps: number; input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
   /** The tool's own notes that the provider changed during the run (Syok Code prints "(switched provider: a -> b)"). */
   switches?: string[];
   steps?: number | null;
@@ -64,7 +64,7 @@ export interface InstanceOpts { backend: Backend; tool: string; adapter?: Adapte
 /** Cost of one run: the tool's own number; else every answering model priced from bench/prices.json; else, only when the
  *  tool named NO model and a pinned model is given (the same-model lanes), its tokens priced as that model and labelled
  *  "prices-assumed"; else unknown. */
-export function instanceCost(u: { costUsd: number | null; byModel?: Record<string, { input: number; output: number }>; inputTokens?: number | null; outputTokens?: number | null }, prices: Prices, assumeModel?: string): { usd: number | null; source: "tool" | "prices" | "prices-assumed" | "unknown" } {
+export function instanceCost(u: { costUsd: number | null; byModel?: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }>; inputTokens?: number | null; outputTokens?: number | null }, prices: Prices, assumeModel?: string): { usd: number | null; source: "tool" | "prices" | "prices-assumed" | "unknown" } {
   if (u.costUsd !== null) return { usd: u.costUsd, source: "tool" };
   const by = Object.entries(u.byModel || {});
   const keys = Object.keys(prices).sort((a, b) => b.length - a.length);
@@ -77,7 +77,10 @@ export function instanceCost(u: { costUsd: number | null; byModel?: Record<strin
   for (const [name, b] of by) {
     const k = keys.find((x) => name.toLowerCase().includes(x.toLowerCase()));
     if (!k) return { usd: null, source: "unknown" }; // one unpriced model makes the whole run unknown
-    usd += (b.input * (prices[k].in ?? 0) + b.output * (prices[k].out ?? 0)) / 1e6;
+      const p = prices[k], cr = b.cacheRead || 0, cw = b.cacheWrite || 0;
+      // Cached tokens are already inside b.input: they are taken out and priced at the cache prices instead.
+      if ((cr || cw) && (p.cache_read === undefined || p.cache_write_5m === undefined)) return { usd: null, source: "unknown" }; // no cache price: never guessed
+      usd += ((b.input - cr - cw) * (p.in ?? 0) + cr * (p.cache_read ?? 0) + cw * (p.cache_write_5m ?? 0) + b.output * (p.out ?? 0)) / 1e6;
   }
   return { usd, source: "prices" };
 }
