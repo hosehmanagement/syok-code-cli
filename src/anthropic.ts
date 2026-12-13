@@ -160,7 +160,7 @@ function messageToBlocks(m: any): any[] {
     blocks.push({
       type: "tool_result",
       tool_use_id: m.tool_call_id,
-      content: String(m.content || ""),
+      content: String(m.content || "").trim() ? String(m.content) : "(empty)",
     });
   } else if (m.role === "system") {
     // System message that came after first non-system: becomes user text block
@@ -278,6 +278,7 @@ export async function readMessagesSSE(body: ReadableStream<Uint8Array>, onText: 
   const dec = new TextDecoder();
   let buf = "";
   let content = "";
+  let streamed = false;
   let model = "";
   let usage: any = {};
   let currentToolUse: any = null;
@@ -285,14 +286,14 @@ export async function readMessagesSSE(body: ReadableStream<Uint8Array>, onText: 
   const toolCalls: any[] = [];
 
   const handleEvent = (eventType: string, data: string) => {
+    if (!eventType) {
+      // No event: line — use the type field inside the data JSON
+      try { eventType = JSON.parse(data)?.type || ""; } catch {}
+    }
     if (eventType === "ping" || !eventType) return;
     if (eventType === "error") {
-      try {
-        const err = JSON.parse(data);
-        throw new Error(err.error?.message || "Anthropic stream error");
-      } catch {
-        throw new Error("Anthropic stream error: " + data);
-      }
+      let err: any; try { err = JSON.parse(data); } catch {}
+      throw new Error(err?.error?.message ?? "Anthropic stream error: " + data);
     }
 
     let j: any;
@@ -318,6 +319,7 @@ export async function readMessagesSSE(body: ReadableStream<Uint8Array>, onText: 
       if (j.delta?.type === "text_delta" && j.delta.text) {
         content += j.delta.text;
         onText(j.delta.text);
+        streamed = true;
       } else if (j.delta?.type === "input_json_delta" && j.delta.partial_json) {
         partialJson += j.delta.partial_json;
       }
@@ -353,7 +355,7 @@ export async function readMessagesSSE(body: ReadableStream<Uint8Array>, onText: 
   for (;;) {
     const { done, value } = await rd.read();
     if (done) break;
-    buf += dec.decode(value, { stream: true });
+    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
     let i: number;
     while ((i = buf.indexOf("\n\n")) >= 0) {
       const chunk = buf.slice(0, i);
@@ -420,7 +422,7 @@ export async function readMessagesSSE(body: ReadableStream<Uint8Array>, onText: 
       cache_read_input_tokens: cacheRead,
       cache_creation_input_tokens: cacheCreation,
     },
-    __streamed: true,
+    __streamed: streamed,
     __model: model,
   };
 }

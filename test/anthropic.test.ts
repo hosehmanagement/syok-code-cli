@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { toMessagesRequest, fromMessagesResponse, readMessagesSSE } from "../src/anthropic.ts";
 import { runAgent, askModel } from "../src/agent.ts";
+import { doctor } from "../src/doctor.ts";
 import { tmpProject } from "./helpers.ts";
 
 type Reply = { message?: any; sse?: string; headers?: Record<string, string> };
@@ -234,7 +235,9 @@ test("full runAgent tool round trip against local stand-in for /v1/messages", as
     }
     expect(s.seen.every((x) => x.auth === null)).toBe(true); // no authorization header
     expect(s.seen.every((x) => x.apikey === "sk-ant-test")).toBe(true); // the key goes in x-api-key
-  expect(r.usage.by).toEqual({ "anthropic / claude-sonnet-5": { steps: 2, input: 230, output: 40 } }); // (100+10+5) per call
+  expect(r.usage.by).toEqual({ "anthropic / claude-sonnet-5": { steps: 2, input: 230, output: 40, cacheRead: 10, cacheWrite: 20 } }); // (100+10+5) per call
+  expect(r.usage.cacheRead === 10).toBe(true);
+  expect(r.usage.cacheWrite === 20).toBe(true);
   } finally { s.stop(); }
 });
 
@@ -289,4 +292,75 @@ test("SYOK_MAX_TOKENS=8192 sends max_tokens 8192", async () => {
     const sent = s.seen.filter((x) => x.path === "/v1/messages").map((x) => x.body);
     expect(sent[0].max_tokens).toBe(8192);
   } finally { s.stop(); }
+});
+
+test("toMessagesRequest: empty or whitespace-only tool result content becomes (empty)", () => {
+const body = { model: "claude-sonnet-5", max_tokens: 100, messages: [
+  { role: "user", content: "hi" },
+  { role: "assistant", content: "", tool_calls: [{ id: "toolu_1", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+  { role: "tool", tool_call_id: "toolu_1", content: "" },
+  { role: "assistant", content: "", tool_calls: [{ id: "toolu_2", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+  { role: "tool", tool_call_id: "toolu_2", content: "   \n\t" },
+] };
+const result = toMessagesRequest(body, {});
+const toolResults = result.messages.flatMap((m: any) => m.content).filter((b: any) => b.type === "tool_result").map((b: any) => ({ type: b.type, tool_use_id: b.tool_use_id, content: b.content }));
+expect(toolResults).toEqual([
+  { type: "tool_result", tool_use_id: "toolu_1", content: "(empty)" },
+  { type: "tool_result", tool_use_id: "toolu_2", content: "(empty)" },
+]);
+});
+
+test("readMessagesSSE: splits events on \\r\\n blank lines", async () => {
+const stream = "event: message_start\r\ndata: " + JSON.stringify({ message: { model: "claude-sonnet-5", usage: { input_tokens: 10, output_tokens: 0 } } }) + "\r\n\r\n" +
+  "event: content_block_delta\r\ndata: " + JSON.stringify({ delta: { type: "text_delta", text: "hi" } }) + "\r\n\r\n";
+const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(stream)); c.close(); } });
+let streamed = "";
+const result = await readMessagesSSE(body, (s) => { streamed += s; });
+expect(streamed).toBe("hi");
+expect(result.__model).toBe("claude-sonnet-5");
+});
+
+test("readMessagesSSE: event with no event: line uses the type field in its data JSON", async () => {
+const stream = "data: " + JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "yo" } }) + "\n\n";
+const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(stream)); c.close(); } });
+let streamed = "";
+await readMessagesSSE(body, (s) => { streamed += s; });
+expect(streamed).toBe("yo");
+});
+
+test("readMessagesSSE: error event throws the server's error.message; non-JSON data uses the raw text", async () => {
+const mk = (data: string) => new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("event: error\ndata: " + data + "\n\n")); c.close(); } });
+await expect(readMessagesSSE(mk(JSON.stringify({ error: { type: "overloaded_error", message: "Overloaded" } })), () => {})).rejects.toThrow("Overloaded");
+await expect(readMessagesSSE(mk("not json"), () => {})).rejects.toThrow("Anthropic stream error: not json");
+});
+
+test("readMessagesSSE: __streamed is false for a tool-only answer", async () => {
+const chunk = (event: string, data: any) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+const stream =
+  chunk("message_start", { message: { model: "claude-sonnet-5", usage: { input_tokens: 10, output_tokens: 0 } } }) +
+  chunk("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "read_file", input: {} } }) +
+  chunk("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: "{}" } }) +
+  chunk("content_block_stop", { index: 0 }) +
+  chunk("message_delta", { delta: {}, usage: { output_tokens: 5 } });
+const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(stream)); c.close(); } });
+const result = await readMessagesSSE(body, () => {});
+expect(result.__streamed).toBe(false);
+expect(result.choices[0].message.tool_calls.length).toBe(1);
+});
+
+test("syok doctor on the new path: AI answer goes to /v1/messages with x-api-key and no authorization", async () => {
+const d = tmpProject({});
+const s = standInMessages([{ message: { content: [{ type: "text", text: "OK" }] } }]);
+const models = (inner: typeof fetch) => (async (u: any, o: any) => (String(u).endsWith("/v1/models") ? Response.json({ data: [{ id: "claude-sonnet-5" }] }) : inner(u, o))) as typeof fetch;
+try {
+  const r = await withEnv({ SYOK_ANTHROPIC_COMPAT: undefined }, () => doctor({ base: "https://api.anthropic.com", key: "sk-ant-test", model: "claude-sonnet-5", root: d, has: () => true, platform: "linux", fetchImpl: models(s.anthropicFetch) }));
+  const line = r.lines.find((l) => l.name === "AI answer");
+  expect(line?.level).toBe("ok");
+  expect(line?.detail).toContain("OK");
+  const msgs = s.seen.filter((x) => x.path === "/v1/messages");
+  expect(msgs.length).toBe(1);
+  expect(msgs[0].apikey).toBe("sk-ant-test");
+  expect(msgs[0].auth).toBeNull();
+  expect(msgs[0].body.max_tokens).toBe(16);
+} finally { s.stop(); }
 });
