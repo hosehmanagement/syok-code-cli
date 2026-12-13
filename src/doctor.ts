@@ -2,7 +2,8 @@
 // It never prints the key: only whether one is set, how long it is, and whether it has the usual start.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { chatUrl, shapeBody } from "./agent.ts";
+import { chatUrl, shapeBody, isAnthropicHost } from "./agent.ts";
+import { toMessagesRequest, fromMessagesResponse } from "./anthropic.ts";
 import { hasProgram } from "./checks.ts";
 import { SITE, sha256 } from "./update.ts";
 
@@ -88,12 +89,17 @@ export async function doctor(o: DoctorOpts): Promise<{ ok: boolean; lines: Line[
     }
     if (reached) {
       const model = o.model || "syok-coder";
-      const c = await timedRetry(f, chatUrl(o.base), { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(shapeBody(o.base, { model, messages: [{ role: "user", content: "Reply with the single word OK." }], max_tokens: 16, temperature: 0 })) }, Math.max(ms, 60000), sleep);
+      // The same path the agent uses: Anthropic's own Messages API for api.anthropic.com (unless the old OpenAI-compatible path is asked for), so doctor proves the real request works.
+      const native = isAnthropicHost(o.base) && process.env.SYOK_ANTHROPIC_COMPAT !== "1";
+      const url = native ? o.base.trim().replace(/\/+$/, "").replace(/\/v1$/, "") + "/v1/messages" : chatUrl(o.base);
+      const headers = native ? { "content-type": "application/json", "x-api-key": o.key.trim(), "anthropic-version": "2023-06-01" } : { ...auth, "content-type": "application/json" };
+      const bodyText = native ? JSON.stringify(toMessagesRequest({ model, messages: [{ role: "user", content: "Reply with the single word OK." }], max_tokens: 16, temperature: 0 }, process.env)) : JSON.stringify(shapeBody(o.base, { model, messages: [{ role: "user", content: "Reply with the single word OK." }], max_tokens: 16, temperature: 0 }));
+      const c = await timedRetry(f, url, { method: "POST", headers, body: bodyText }, Math.max(ms, 60000), sleep);
       if (c.err) add("fail", "AI answer", c.err, "Syok was reached but no AI answered. Check in Syok that at least one provider key is working.");
       else if (BUSY.has(c.res!.status)) { const t = await reason(c.res!); add("fail", "AI answer", `Syok answered "busy" (error ${c.res!.status}${t ? ": " + t : ""}), also when asked again a few seconds later`, BUSY_FIX); }
       else if (!c.res!.ok) { let t = ""; try { t = (await c.res!.text()).replace(/\s+/g, " ").slice(0, 200); } catch {} add("fail", "AI answer", `error ${c.res!.status}${t ? ": " + t : ""}`, "Open Syok and check your provider keys and their limits."); }
       else {
-        let text = ""; try { const j: any = await c.res!.json(); text = String(j?.choices?.[0]?.message?.content || "").trim(); } catch {}
+        let text = ""; try { const j: any = await c.res!.json(); text = String((native ? fromMessagesResponse(j) : j)?.choices?.[0]?.message?.content || "").trim(); } catch {}
         const prov = c.res!.headers.get("x-syok-provider") || "", pm = c.res!.headers.get("x-syok-model") || "";
         if (!text) add("fail", "AI answer", "the answer was empty", "Try again; if it stays empty, check your provider keys in Syok.");
         else add("ok", "AI answer", `"${text.slice(0, 40)}" in ${c.took} ms${prov ? `, answered by ${prov}${pm ? " (" + pm + ")" : ""}` : ""} for model ${model}`);

@@ -1,4 +1,5 @@
 import { recordCall } from "./usage.ts";
+import { toMessagesRequest, fromMessagesResponse, readMessagesSSE } from "./anthropic.ts";
 import { foldMessages, isTooManyMessages } from "./fold.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { memoryPrompt, memoryDir } from "./memory.ts";
@@ -334,7 +335,46 @@ export const chatUrl = (base: string) => base.trim().replace(/\/+$/, "").replace
 export const retryTiming = { throttleWaitMs: 45_000, throttleAttempts: 10 };
 const isThrottled = (status: number, body: string) => status === 503 && /exceeded resource limits|error code 1102/i.test(body);
 const THROTTLE_NOTE = "Your Syok worker is being throttled by Cloudflare (the Workers Free plan allows 10 ms of CPU per request). ";
+/** Anthropic's own Messages API (POST /v1/messages): the same retries and error text as chat(), but the body and answer in Anthropic's format, with cache_control markers for prompt caching. */
+async function anthropicChat(base: string, key: string, body: any, f: typeof fetch, signal?: AbortSignal, onToken?: (s: string) => void) {
+  let last = ""; let normal = 0;
+  const url = base.trim().replace(/\/+$/, "").replace(/\/v1$/, "") + "/v1/messages";
+  const host = url.replace(/^(https?:\/\/[^/]+).*/, "$1");
+  while (true) {
+    let emitted = false; let wait = 0;
+    try {
+      const payload = toMessagesRequest(body, process.env);
+      if (onToken) payload.stream = true;
+      const r = await f(url, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key.trim(), "anthropic-version": "2023-06-01" }, body: JSON.stringify(payload), signal });
+      if (r.ok) {
+        if (onToken && r.body && (r.headers.get("content-type") || "").includes("text/event-stream")) { const sse = await readMessagesSSE(r.body, (s) => { emitted = true; onToken(s); }); sse.__route = routeOf(base, r.headers, sse.__model); return sse; }
+        const data = fromMessagesResponse(await r.json() as any);
+        data.__route = routeOf(base, r.headers, data.model);
+        return data;
+      }
+      const raw = await r.text();
+      const bodyText = briefBody(raw);
+      const said = serverMessage(raw);
+      last = said ? `${briefBody(said)} (HTTP ${r.status} from ${host})` : `HTTP ${r.status} from ${host}: ${bodyText}`;
+      if ([408, 409, 425, 429, 500, 502, 503, 504, 529].includes(r.status)) { // 529: Anthropic "overloaded"
+        if (++normal >= 6) break;
+        wait = [700, 2800, 6000, 12000, 20000][normal - 1] ?? 20000;
+        const ra = Number(r.headers.get("retry-after")); if (ra > 0) wait = Math.min(30000, Math.max(wait, ra * 1000));
+      } else break;
+    } catch (e: any) {
+      if (signal?.aborted) throw e;
+      if (emitted) throw new Error("The connection dropped while the answer was streaming: " + (e.message || e));
+      last = e.message || String(e);
+      if (++normal >= 6) break;
+      wait = [700, 2800, 6000, 12000, 20000][normal - 1] ?? 20000;
+    }
+    await new Promise((ok) => setTimeout(ok, wait));
+  }
+  throw new Error("The AI service failed: " + last);
+}
 async function chat(base: string, key: string, body: any, f: typeof fetch, signal?: AbortSignal, onToken?: (s: string) => void, note?: (s: string) => void) {
+  // Anthropic's own Messages API (with prompt caching) when the address is api.anthropic.com, unless the old OpenAI-compatible path is asked for (SYOK_ANTHROPIC_COMPAT=1).
+  if (isAnthropicHost(base) && process.env.SYOK_ANTHROPIC_COMPAT !== "1") return anthropicChat(base, key, body, f, signal, onToken);
   let last = ""; let normal = 0, throttled = 0;
   const host = chatUrl(base).replace(/^(https?:\/\/[^/]+).*/, "$1");
   while (true) {
@@ -359,7 +399,7 @@ async function chat(base: string, key: string, body: any, f: typeof fetch, signa
         if (++throttled > retryTiming.throttleAttempts) { last = THROTTLE_NOTE + "It stayed throttled for too long. Try again in a few minutes, or move that Cloudflare account to the Workers Paid plan. " + last; break; }
         wait = retryTiming.throttleWaitMs;
         note?.(THROTTLE_NOTE + `Waiting ${Math.round(wait / 1000)} s and trying again (${throttled}/${retryTiming.throttleAttempts})...`);
-      } else if ([408, 409, 425, 429, 500, 502, 503, 504].includes(r.status)) {
+      } else if ([408, 409, 425, 429, 500, 502, 503, 504, 529].includes(r.status)) {
         if (++normal >= 6) break;
         wait = [700, 2800, 6000, 12000, 20000][normal - 1] ?? 20000;
         const ra = Number(r.headers.get("retry-after")); if (ra > 0) wait = Math.min(30000, Math.max(wait, ra * 1000));
