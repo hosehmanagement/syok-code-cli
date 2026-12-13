@@ -364,3 +364,16 @@ try {
   expect(msgs[0].body.max_tokens).toBe(16);
 } finally { s.stop(); }
 });
+test("readMessagesSSE: a \\r\\n split across two network chunks still ends the event", async () => {
+  const ev = (o: any) => "event: " + o.type + "\r\ndata: " + JSON.stringify(o) + "\r\n\r\n";
+  const all = ev({ type: "message_start", message: { model: "claude-sonnet-5", usage: { input_tokens: 5, output_tokens: 1 } } }) + ev({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) + ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi" } }) + ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " there" } }) + ev({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } });
+  // cut every "\r\n" between its \r and its \n, so each chunk ends with a lone \r
+  const parts = all.split("\n").flatMap((x, i, a) => (i < a.length - 1 ? [x, "\n"] : [x])).filter((x) => x !== "");
+  const enc = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({ start(c) { for (const p of parts) c.enqueue(enc.encode(p)); c.close(); } });
+  let seen = ""; const r = await readMessagesSSE(body, (t) => { seen += t; });
+  expect(seen).toBe("Hi there");
+  expect(r.choices[0].message.content).toBe("Hi there");
+  expect(r.usage.completion_tokens).toBe(3);
+  expect(r.__model).toBe("claude-sonnet-5");
+});

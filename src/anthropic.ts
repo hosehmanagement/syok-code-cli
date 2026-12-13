@@ -355,7 +355,7 @@ export async function readMessagesSSE(body: ReadableStream<Uint8Array>, onText: 
   for (;;) {
     const { done, value } = await rd.read();
     if (done) break;
-    buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, "\n"); // a \r\n split across two chunks is joined first
     let i: number;
     while ((i = buf.indexOf("\n\n")) >= 0) {
       const chunk = buf.slice(0, i);
